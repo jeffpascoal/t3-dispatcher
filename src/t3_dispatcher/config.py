@@ -41,6 +41,8 @@ class Settings:
     deny_patterns: tuple[str, ...]
     deny_providers: tuple[str, ...]
     allowed_providers: tuple[str, ...]
+    default_provider: str | None
+    default_model: str | None
     max_message_bytes: int
     cli_timeout_seconds: int
     github_client_id: str | None
@@ -101,6 +103,10 @@ class Settings:
         allowed_providers = _parse_csv(
             get("T3_DISPATCHER_ALLOWED_PROVIDERS"), lower=True
         )
+        default_provider = get("T3_DISPATCHER_DEFAULT_PROVIDER")
+        default_model = get("T3_DISPATCHER_DEFAULT_MODEL")
+        default_provider = default_provider.strip() if default_provider else None
+        default_model = default_model.strip() if default_model else None
         max_message_bytes = int(
             get("T3_DISPATCHER_MAX_MESSAGE_BYTES", "32768") or "32768"
         )
@@ -138,6 +144,8 @@ class Settings:
             deny_patterns=deny_patterns,
             deny_providers=deny_providers,
             allowed_providers=allowed_providers,
+            default_provider=default_provider or None,
+            default_model=default_model or None,
             max_message_bytes=max_message_bytes,
             cli_timeout_seconds=cli_timeout_seconds,
             github_client_id=github_client_id,
@@ -153,6 +161,22 @@ class Settings:
         return settings
 
     def validate(self) -> None:
+        if bool(self.default_provider) != bool(self.default_model):
+            raise ValueError(
+                "T3_DISPATCHER_DEFAULT_PROVIDER and T3_DISPATCHER_DEFAULT_MODEL "
+                "must be set together"
+            )
+        if self.default_provider:
+            lowered = self.default_provider.lower()
+            if any(d and d in lowered for d in self.deny_providers):
+                raise ValueError(
+                    "T3_DISPATCHER_DEFAULT_PROVIDER matches T3_DISPATCHER_DENY_PROVIDERS"
+                )
+            if self.allowed_providers and lowered not in self.allowed_providers:
+                raise ValueError(
+                    "T3_DISPATCHER_DEFAULT_PROVIDER is not in T3_DISPATCHER_ALLOWED_PROVIDERS"
+                )
+
         if self.github_oauth_enabled:
             if not (self.github_client_id and self.github_client_secret):
                 raise ValueError(

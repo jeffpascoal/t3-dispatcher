@@ -58,6 +58,9 @@ class FakeT3Client:
         ][:limit]
 
     async def start_thread(self, project_id: str, message: str, **kwargs: Any) -> dict[str, Any]:
+        # Mirror T3Client.start_thread argument checks.
+        if bool(kwargs.get("provider")) != bool(kwargs.get("model")):
+            raise RuntimeError("`provider` and `model` must be provided together")
         self.started.append({"projectId": project_id, "message": message, **kwargs})
         thread_id = f"thread-{len(self.started)}"
         self._threads[thread_id] = {
@@ -175,3 +178,93 @@ async def test_mcp_tools_enforce_scope_and_write_secret_free_audit(tmp_path: Pat
     lines = [json.loads(line) for line in audit_text.splitlines() if line.strip()]
     assert any(e["tool"] == "t3_start_thread" and e["decision"] == "allow" and "message_sha256" in e for e in lines)
     assert any(e["tool"] == "t3_get_thread" and e["decision"] == "deny" for e in lines)
+
+
+@pytest.mark.asyncio
+async def test_allowlist_fails_closed_on_provider(tmp_path: Path) -> None:
+    allowed_root = tmp_path / "allowed"
+    proj_dir = allowed_root / "proj"
+    proj_dir.mkdir(parents=True)
+    fake_client = FakeT3Client(
+        projects=[ProjectInfo("p1", "Proj", str(proj_dir))],
+        threads={
+            "th-team": {"thread": {"threadId": "th-team", "projectId": "p1", "providerInstanceId": "claudeAgent_team"}},
+            "th-codex": {"thread": {"threadId": "th-codex", "projectId": "p1", "providerInstanceId": "codex_personal"}},
+            "th-unknown": {"thread": {"threadId": "th-unknown", "projectId": "p1"}},
+        },
+    )
+    base_env = {
+        "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+        "T3_DISPATCHER_STATE_DIR": str(tmp_path / "state"),
+        "T3_DISPATCHER_INSECURE_NO_AUTH": "true",
+        "T3_DISPATCHER_ALLOWED_PROVIDERS": "claudeAgent_team",
+    }
+
+    # Allowlist without a default: a missing provider is refused, nothing is started.
+    strict_audit = AuditLogger(tmp_path / "state")
+    strict = create_mcp_server(
+        Settings.from_env(base_env),
+        t3_client=fake_client,
+        audit_logger=strict_audit,
+    )
+    async with Client(strict) as client:
+        with pytest.raises(Exception, match="provider is required"):
+            await client.call_tool("t3_start_thread", {"project_id": "p1", "message": "hi"})
+    assert fake_client.started == []
+    strict_lines = [json.loads(l) for l in strict_audit.path.read_text().splitlines() if l.strip()]
+    assert [(e["tool"], e["decision"]) for e in strict_lines] == [("t3_start_thread", "deny")]
+
+    # With a default: the dispatcher passes the explicit pair to T3.
+    audit = AuditLogger(tmp_path / "state2")
+    with_default = create_mcp_server(
+        Settings.from_env(
+            {
+                **base_env,
+                "T3_DISPATCHER_DEFAULT_PROVIDER": "claudeAgent_team",
+                "T3_DISPATCHER_DEFAULT_MODEL": "claude-opus-5-5",
+            }
+        ),
+        t3_client=fake_client,
+        audit_logger=audit,
+    )
+    async with Client(with_default) as client:
+        await client.call_tool("t3_start_thread", {"project_id": "p1", "message": "hi"})
+        assert fake_client.started[-1]["provider"] == "claudeAgent_team"
+        assert fake_client.started[-1]["model"] == "claude-opus-5-5"
+
+        with pytest.raises(Exception, match="`options` requires"):
+            await client.call_tool(
+                "t3_start_thread",
+                {"project_id": "p1", "message": "hi", "options": ["effort=high"]},
+            )
+        assert len(fake_client.started) == 1
+
+        # Case-insensitive match is canonicalised to the exact T3 instance id.
+        await client.call_tool(
+            "t3_start_thread",
+            {"project_id": "p1", "message": "hi", "provider": "CLAUDEAGENT_TEAM", "model": "claude-sonnet-5-5"},
+        )
+        assert fake_client.started[-1]["provider"] == "claudeAgent_team"
+        assert fake_client.started[-1]["model"] == "claude-sonnet-5-5"
+
+        # Provider without model is a partial pair: refused even for the default provider.
+        with pytest.raises(Exception, match="requires `model`"):
+            await client.call_tool(
+                "t3_start_thread",
+                {"project_id": "p1", "message": "hi", "provider": "claudeAgent_team"},
+            )
+        assert len(fake_client.started) == 2
+
+        sent = await client.call_tool("t3_send_message", {"thread_id": "th-team", "message": "go"})
+        assert sent.data["queued"] is True
+        with pytest.raises(Exception, match="allowed list"):
+            await client.call_tool("t3_send_message", {"thread_id": "th-codex", "message": "go"})
+        with pytest.raises(Exception, match="unknown"):
+            await client.call_tool("t3_send_message", {"thread_id": "th-unknown", "message": "go"})
+    assert fake_client.sent == [("th-team", "go")]
+
+    lines = [json.loads(l) for l in audit.path.read_text().splitlines() if l.strip()]
+    start = next(e for e in lines if e["tool"] == "t3_start_thread")
+    assert start["provider"] == "claudeAgent_team"
+    denied = [e for e in lines if e["tool"] == "t3_send_message" and e["decision"] == "deny"]
+    assert {e.get("provider") for e in denied} == {"codex_personal", None}
