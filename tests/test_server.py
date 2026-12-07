@@ -242,10 +242,18 @@ async def test_allowlist_fails_closed_on_provider(tmp_path: Path) -> None:
         # Case-insensitive match is canonicalised to the exact T3 instance id.
         await client.call_tool(
             "t3_start_thread",
-            {"project_id": "p1", "message": "hi", "provider": "CLAUDEAGENT_TEAM"},
+            {"project_id": "p1", "message": "hi", "provider": "CLAUDEAGENT_TEAM", "model": "claude-sonnet-5-5"},
         )
         assert fake_client.started[-1]["provider"] == "claudeAgent_team"
-        assert fake_client.started[-1]["model"] == "claude-opus-5-5"
+        assert fake_client.started[-1]["model"] == "claude-sonnet-5-5"
+
+        # Provider without model is a partial pair: refused even for the default provider.
+        with pytest.raises(Exception, match="requires `model`"):
+            await client.call_tool(
+                "t3_start_thread",
+                {"project_id": "p1", "message": "hi", "provider": "claudeAgent_team"},
+            )
+        assert len(fake_client.started) == 2
 
         sent = await client.call_tool("t3_send_message", {"thread_id": "th-team", "message": "go"})
         assert sent.data["queued"] is True

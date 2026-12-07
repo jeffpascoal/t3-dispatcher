@@ -80,8 +80,9 @@ class ScopePolicy:
         """Return the (provider, model) pair a new thread must run with.
 
         Fail-closed: when an allowlist is configured, the T3 project/global
-        default is never trusted. A missing provider becomes the configured
-        default, or the call is denied.
+        default is never trusted. The configured default pair applies only
+        when the caller sends neither provider, model nor options; any
+        partial pair is denied.
         """
         provider = provider.strip() if provider else None
         model = model.strip() if model else None
@@ -99,11 +100,11 @@ class ScopePolicy:
                 )
             return None, None
         self._check_provider(provider)
-        if self.default_provider and provider.lower() == self.default_provider.lower():
-            # T3 resolves provider instances by exact id: use the canonical spelling.
-            return self.default_provider, model or self.default_model
         if not model:
             raise PolicyError(f"`provider` '{provider}' requires `model`")
+        if self.default_provider and provider.lower() == self.default_provider.lower():
+            # T3 resolves provider instances by exact id: use the canonical spelling.
+            return self.default_provider, model
         return provider, model
 
     def validate_thread_provider(self, provider: str | None) -> None:

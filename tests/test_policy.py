@@ -98,9 +98,10 @@ def test_resolve_provider_injects_default_and_keeps_case(tmp_path: Path) -> None
     )
     assert policy.resolve_provider(None, None) == ("claudeAgent_team", "opus")
     assert policy.resolve_provider("  ", None) == ("claudeAgent_team", "opus")
-    # The default provider in any case gets the canonical id and, if missing, the default model.
-    assert policy.resolve_provider("CLAUDEAGENT_TEAM", None) == ("claudeAgent_team", "opus")
+    # The default provider in any case gets the canonical id; the model is never filled in.
     assert policy.resolve_provider("claudeagent_team", "sonnet") == ("claudeAgent_team", "sonnet")
+    with pytest.raises(PolicyError, match="requires `model`"):
+        policy.resolve_provider("CLAUDEAGENT_TEAM", None)
     with pytest.raises(PolicyError, match="requires `provider`"):
         policy.resolve_provider(None, "sonnet")
     # Options never ride on a default pair the caller did not choose.
