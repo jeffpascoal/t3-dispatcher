@@ -237,3 +237,33 @@ async def test_multiauth_accepts_static_bearer_alongside_github_oauth(tmp_path: 
             )
             assert good.status_code == 200
 
+
+
+def test_settings_default_provider_validation(tmp_path: Path) -> None:
+    base = {
+        "T3_DISPATCHER_ALLOWED_ROOT": str(tmp_path),
+        "T3_DISPATCHER_INSECURE_NO_AUTH": "true",
+        "T3_DISPATCHER_ALLOWED_PROVIDERS": "Team",
+        "T3_DISPATCHER_DENY_PROVIDERS": "codex",
+    }
+    with pytest.raises(ValueError, match="must be set together"):
+        Settings.from_env({**base, "T3_DISPATCHER_DEFAULT_PROVIDER": "Team"})
+    with pytest.raises(ValueError, match="must be set together"):
+        Settings.from_env({**base, "T3_DISPATCHER_DEFAULT_MODEL": "opus"})
+    with pytest.raises(ValueError, match="not in T3_DISPATCHER_ALLOWED_PROVIDERS"):
+        Settings.from_env(
+            {**base, "T3_DISPATCHER_DEFAULT_PROVIDER": "other", "T3_DISPATCHER_DEFAULT_MODEL": "m"}
+        )
+    with pytest.raises(ValueError, match="DENY_PROVIDERS"):
+        Settings.from_env(
+            {
+                **base,
+                "T3_DISPATCHER_ALLOWED_PROVIDERS": "",
+                "T3_DISPATCHER_DEFAULT_PROVIDER": "codex_x",
+                "T3_DISPATCHER_DEFAULT_MODEL": "m",
+            }
+        )
+    ok = Settings.from_env(
+        {**base, "T3_DISPATCHER_DEFAULT_PROVIDER": "Team", "T3_DISPATCHER_DEFAULT_MODEL": "opus"}
+    )
+    assert (ok.default_provider, ok.default_model) == ("Team", "opus")

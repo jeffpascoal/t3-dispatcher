@@ -48,6 +48,8 @@ def create_mcp_server(
         deny_patterns=settings.deny_patterns,
         deny_providers=settings.deny_providers,
         allowed_providers=settings.allowed_providers,
+        default_provider=settings.default_provider,
+        default_model=settings.default_model,
         max_message_bytes=settings.max_message_bytes,
     )
     client = t3_client or T3Client(
@@ -217,7 +219,7 @@ def create_mcp_server(
         actor, auth_method = _current_actor()
         try:
             _require_allowed_project(project_id)
-            policy.validate_provider(provider)
+            provider, model = policy.resolve_provider(provider, model)
             policy.validate_message(message)
 
             result = await client.start_thread(
@@ -339,6 +341,7 @@ def create_mcp_server(
         t0 = time.monotonic()
         actor, auth_method = _current_actor()
         project_id: str | None = None
+        thread_provider: str | None = None
         try:
             policy.validate_message(message)
             existing = await client.get_thread(thread_id, messages=0)
@@ -347,6 +350,9 @@ def create_mcp_server(
             if not project_id:
                 raise PolicyError("Thread does not belong to an allowed project")
             _require_allowed_project(project_id)
+            thread_provider = thread.get("providerInstanceId")
+            thread_provider = str(thread_provider) if thread_provider else None
+            policy.validate_thread_provider(thread_provider)
 
             result = await client.send_message(thread_id, message)
             audit.record(
@@ -355,6 +361,7 @@ def create_mcp_server(
                 auth_method=auth_method,
                 project_id=project_id,
                 thread_id=thread_id,
+                provider=thread_provider,
                 decision="allow",
                 message=message,
                 duration_ms=int((time.monotonic() - t0) * 1000),
@@ -367,6 +374,7 @@ def create_mcp_server(
                 auth_method=auth_method,
                 project_id=project_id,
                 thread_id=thread_id,
+                provider=thread_provider,
                 decision="deny",
                 reason=str(exc),
                 message=message,
@@ -380,6 +388,7 @@ def create_mcp_server(
                 auth_method=auth_method,
                 project_id=project_id,
                 thread_id=thread_id,
+                provider=thread_provider,
                 decision="error",
                 reason=str(exc),
                 message=message,

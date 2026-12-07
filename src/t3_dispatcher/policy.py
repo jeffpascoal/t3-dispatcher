@@ -14,6 +14,8 @@ class ScopePolicy:
     deny_patterns: tuple[str, ...] = ()
     deny_providers: tuple[str, ...] = ()
     allowed_providers: tuple[str, ...] = ()
+    default_provider: str | None = None
+    default_model: str | None = None
     max_message_bytes: int = 32768
 
     def _matches_deny(self, text: str) -> str | None:
@@ -61,17 +63,52 @@ class ScopePolicy:
             )
         return self.assert_project_allowed(resolved, title=title)
 
-    def validate_provider(self, provider: str | None) -> None:
-        if not provider:
-            return
+    def _check_provider(self, provider: str) -> None:
         lowered = provider.strip().lower()
-        if not lowered:
-            return
         for denied in self.deny_providers:
             if denied and denied in lowered:
                 raise PolicyError(f"Provider '{provider}' is not allowed")
         if self.allowed_providers and lowered not in self.allowed_providers:
             raise PolicyError(f"Provider '{provider}' is not in the allowed list")
+
+    def resolve_provider(
+        self, provider: str | None, model: str | None
+    ) -> tuple[str | None, str | None]:
+        """Return the (provider, model) pair a new thread must run with.
+
+        Fail-closed: when an allowlist is configured, the T3 project/global
+        default is never trusted. A missing provider becomes the configured
+        default, or the call is denied.
+        """
+        provider = provider.strip() if provider else None
+        model = model.strip() if model else None
+        if not provider:
+            if model:
+                raise PolicyError("`model` requires `provider`")
+            if self.default_provider:
+                return self.default_provider, self.default_model
+            if self.allowed_providers:
+                raise PolicyError(
+                    "provider is required when T3_DISPATCHER_ALLOWED_PROVIDERS is set"
+                )
+            return None, None
+        self._check_provider(provider)
+        if self.default_provider and provider.lower() == self.default_provider.lower():
+            # T3 resolves provider instances by exact id: use the canonical spelling.
+            return self.default_provider, model or self.default_model
+        if not model:
+            raise PolicyError(f"`provider` '{provider}' requires `model`")
+        return provider, model
+
+    def validate_thread_provider(self, provider: str | None) -> None:
+        """Check the provider an existing thread runs on before writing to it."""
+        if not provider or not provider.strip():
+            if self.allowed_providers:
+                raise PolicyError(
+                    "Thread provider is unknown; refusing under T3_DISPATCHER_ALLOWED_PROVIDERS"
+                )
+            return
+        self._check_provider(provider)
 
     def validate_message(self, message: str) -> bytes:
         if not message or not message.strip():
