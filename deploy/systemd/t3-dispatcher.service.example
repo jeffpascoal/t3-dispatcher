@@ -1,0 +1,18 @@
+[Unit]
+Description=t3-dispatcher MCP server
+After=network-online.target t3code.service
+Wants=t3code.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+EnvironmentFile=%h/.config/t3-dispatcher/env
+ExecStart=%h/projects/t3-dispatcher/.venv/bin/t3-dispatcher
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

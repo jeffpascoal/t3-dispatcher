@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.env
+.env.*
+!.env.example
+state/
+*.key
+*.token
+*.jsonl

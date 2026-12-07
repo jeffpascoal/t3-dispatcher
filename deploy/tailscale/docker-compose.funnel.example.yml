@@ -1,0 +1,26 @@
+# Example isolated Tailscale Funnel sidecar for exposing only the MCP bridge.
+# Keep the T3 Code web UI port private on your tailnet; expose only t3-dispatcher.
+#
+# Required Tailscale ACL snippet:
+#   "nodeAttrs": [{ "target": ["tag:t3-dispatcher"], "attr": ["funnel"] }]
+#
+# Before running:
+#   1. Create an auth key tagged with `tag:t3-dispatcher`.
+#   2. Point serve-config.json at the loopback/bridge address of t3-dispatcher (e.g. port 3780).
+
+services:
+  ts-t3-dispatcher:
+    image: tailscale/tailscale:stable
+    container_name: ts-t3-dispatcher
+    hostname: t3-dispatcher
+    restart: unless-stopped
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_AUTHKEY: ${TS_AUTHKEY}
+      TS_SERVE_CONFIG: /config/serve-config.json
+    volumes:
+      - ./ts-state:/var/lib/tailscale
+      - ./serve-config.json:/config/serve-config.json:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
