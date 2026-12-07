@@ -232,6 +232,13 @@ async def test_allowlist_fails_closed_on_provider(tmp_path: Path) -> None:
         assert fake_client.started[-1]["provider"] == "claudeAgent_team"
         assert fake_client.started[-1]["model"] == "claude-opus-5-5"
 
+        with pytest.raises(Exception, match="`options` requires"):
+            await client.call_tool(
+                "t3_start_thread",
+                {"project_id": "p1", "message": "hi", "options": ["effort=high"]},
+            )
+        assert len(fake_client.started) == 1
+
         # Case-insensitive match is canonicalised to the exact T3 instance id.
         await client.call_tool(
             "t3_start_thread",

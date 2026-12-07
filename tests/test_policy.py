@@ -103,6 +103,15 @@ def test_resolve_provider_injects_default_and_keeps_case(tmp_path: Path) -> None
     assert policy.resolve_provider("claudeagent_team", "sonnet") == ("claudeAgent_team", "sonnet")
     with pytest.raises(PolicyError, match="requires `provider`"):
         policy.resolve_provider(None, "sonnet")
+    # Options never ride on a default pair the caller did not choose.
+    with pytest.raises(PolicyError, match="`options` requires"):
+        policy.resolve_provider(None, None, ["effort=high"])
+    with pytest.raises(PolicyError, match="`options` requires"):
+        policy.resolve_provider("claudeAgent_team", None, ["effort=high"])
+    assert policy.resolve_provider("claudeAgent_team", "opus", ["effort=high"]) == (
+        "claudeAgent_team",
+        "opus",
+    )
 
 
 def test_resolve_provider_requires_model_for_non_default(tmp_path: Path) -> None:

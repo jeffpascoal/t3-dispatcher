@@ -72,7 +72,10 @@ class ScopePolicy:
             raise PolicyError(f"Provider '{provider}' is not in the allowed list")
 
     def resolve_provider(
-        self, provider: str | None, model: str | None
+        self,
+        provider: str | None,
+        model: str | None,
+        options: list[str] | None = None,
     ) -> tuple[str | None, str | None]:
         """Return the (provider, model) pair a new thread must run with.
 
@@ -82,6 +85,9 @@ class ScopePolicy:
         """
         provider = provider.strip() if provider else None
         model = model.strip() if model else None
+        if options and not (provider and model):
+            # Options are model-specific: never apply them to a default the caller did not pick.
+            raise PolicyError("`options` requires explicit `provider` and `model`")
         if not provider:
             if model:
                 raise PolicyError("`model` requires `provider`")

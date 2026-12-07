@@ -219,7 +219,7 @@ def create_mcp_server(
         actor, auth_method = _current_actor()
         try:
             _require_allowed_project(project_id)
-            provider, model = policy.resolve_provider(provider, model)
+            provider, model = policy.resolve_provider(provider, model, options)
             policy.validate_message(message)
 
             result = await client.start_thread(
