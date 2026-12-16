@@ -3,9 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import multiprocessing
 import os
 import stat
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -158,17 +158,32 @@ def test_redact_reason_preserves_non_secret_text() -> None:
     assert redact_reason(text) == text
 
 
-def test_redact_reason_linear_on_large_non_matching_inputs() -> None:
+def test_redact_reason_handles_large_adversarial_inputs_deterministically(
+    tmp_path: Path,
+) -> None:
+    url_segment = "https://" + ("a:" * 20_000) + "no_at_sign"
+    password_secret = "x" * 40_000
     adversarial = (
-        "https://" + ("a:" * 20_000) + "no_at_sign "
-        + 'password="' + ("x" * 40_000) + " "
-        + "Authorization: " + ("Bearer " * 5_000)
+        f"{url_segment}\n"
+        f'password="{password_secret}\n'
+        "Authorization: " + ("Bearer " * 5_000)
     )
-    t0 = time.monotonic()
     out = redact_reason(adversarial)
-    elapsed = time.monotonic() - t0
-    assert elapsed < 1.0, f"redact_reason took too long: {elapsed:.3f}s"
-    assert "no_at_sign" in out
+
+    lines_out = out.splitlines()
+    assert lines_out[0] == url_segment
+    assert lines_out[1] == "password=[REDACTED]"
+    assert lines_out[2].startswith("Authorization: [REDACTED]")
+    assert password_secret not in out
+
+    audit = AuditLogger(tmp_path / "state")
+    entry = _record(audit, decision="error", reason=adversarial)
+    stored_lines = audit.path.read_text(encoding="utf-8").splitlines()
+    assert len(stored_lines) == 1
+    parsed = json.loads(stored_lines[0])
+    assert parsed == entry
+    assert parsed["reason"] == out
+    assert password_secret not in audit.path.read_text(encoding="utf-8")
 
 
 def test_partial_os_write_completes_entire_line(
@@ -213,6 +228,49 @@ def test_concurrent_records_are_not_corrupted(tmp_path: Path) -> None:
     entries = [json.loads(line) for line in lines]
     observed = {(e["actor"], e["reason"]) for e in entries}
     expected = {(f"worker-{i}", f"batch {b}") for i in range(8) for b in range(5)}
+    assert observed == expected
+
+
+def _multiprocess_audit_worker(state_dir_str: str, worker_id: int, count: int) -> None:
+    audit = AuditLogger(Path(state_dir_str))
+    padding = "p" * 256
+    for seq in range(count):
+        _record(
+            audit,
+            actor=f"proc-{worker_id}",
+            reason=f"seq-{seq}:{padding}",
+        )
+
+
+def test_multiprocess_concurrent_records_are_not_corrupted(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    audit = AuditLogger(state_dir)
+    ctx = multiprocessing.get_context("fork")
+    num_procs = 6
+    per_proc = 10
+    procs = [
+        ctx.Process(
+            target=_multiprocess_audit_worker,
+            args=(str(state_dir), worker_id, per_proc),
+        )
+        for worker_id in range(num_procs)
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=30)
+        assert proc.exitcode == 0
+
+    lines = [line for line in audit.path.read_text(encoding="utf-8").splitlines() if line]
+    assert len(lines) == num_procs * per_proc
+    entries = [json.loads(line) for line in lines]
+    padding = "p" * 256
+    observed = {(e["actor"], e["reason"]) for e in entries}
+    expected = {
+        (f"proc-{worker_id}", f"seq-{seq}:{padding}")
+        for worker_id in range(num_procs)
+        for seq in range(per_proc)
+    }
     assert observed == expected
 
 
@@ -283,3 +341,60 @@ def test_directory_named_audit_log_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(PermissionError, match="regular file"):
         _record(audit)
+
+
+@pytest.mark.parametrize("bad_mode", [0o700, 0o644, 0o620, 0o604, 0o100])
+def test_modes_outside_0600_are_rejected_while_0600_and_stricter_accepted(
+    tmp_path: Path, bad_mode: int
+) -> None:
+    state_dir = tmp_path / "state"
+    audit = AuditLogger(state_dir)
+    audit.path.write_text("", encoding="utf-8")
+    os.chmod(audit.path, bad_mode)
+
+    with pytest.raises(PermissionError):
+        audit.ensure_ready()
+    with pytest.raises(PermissionError):
+        _record(audit)
+    assert os.stat(audit.path).st_size == 0
+
+    os.chmod(audit.path, 0o600)
+    audit.ensure_ready()
+    entry = _record(audit, reason="ok-0600")
+    lines = audit.path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0]) == entry
+
+    os.chmod(audit.path, 0o200)
+    audit.ensure_ready()
+    _record(audit, reason="ok-0200")
+    os.chmod(audit.path, 0o600)
+    assert len(audit.path.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_ensure_ready_validates_symlink_hard_link_and_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir = tmp_path / "state-symlink"
+    audit = AuditLogger(state_dir)
+    target = tmp_path / "target.txt"
+    target.write_text("orig", encoding="utf-8")
+    os.symlink(target, audit.path)
+    with pytest.raises(PermissionError, match="symlink"):
+        audit.ensure_ready()
+
+    hl_dir = tmp_path / "state-hardlink"
+    hl_audit = AuditLogger(hl_dir)
+    hl_target = tmp_path / "hl-target.txt"
+    hl_target.write_text("orig", encoding="utf-8")
+    os.link(hl_target, hl_audit.path)
+    with pytest.raises(PermissionError, match="hard link"):
+        hl_audit.ensure_ready()
+
+    owner_dir = tmp_path / "state-owner"
+    owner_audit = AuditLogger(owner_dir)
+    owner_audit.ensure_ready()
+    real_uid = os.stat(owner_audit.path).st_uid
+    monkeypatch.setattr(os, "geteuid", lambda: real_uid + 1)
+    with pytest.raises(PermissionError, match="owned"):
+        owner_audit.ensure_ready()

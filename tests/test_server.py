@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -19,8 +20,10 @@ class FakeT3Client:
         self._threads = dict(threads)
         self.started: list[dict[str, Any]] = []
         self.sent: list[tuple[str, str]] = []
+        self.calls: list[str] = []
 
     def list_projects(self, *, include_archived: bool = False) -> list[ProjectInfo]:
+        self.calls.append("list_projects")
         return [
             p for p in self._projects if include_archived or p.archived_at is None
         ]
@@ -28,8 +31,9 @@ class FakeT3Client:
     def find_project_by_id(
         self, project_id: str, *, include_archived: bool = True
     ) -> ProjectInfo | None:
-        for p in self.list_projects(include_archived=include_archived):
-            if p.project_id == project_id:
+        self.calls.append("find_project_by_id")
+        for p in self._projects:
+            if (include_archived or p.archived_at is None) and p.project_id == project_id:
                 return p
         return None
 
@@ -40,6 +44,7 @@ class FakeT3Client:
         title: str | None = None,
         create_directory: bool = True,
     ) -> dict[str, Any]:
+        self.calls.append("create_project")
         if create_directory:
             workspace_root.mkdir(parents=True, exist_ok=True)
         proj = ProjectInfo(
@@ -51,6 +56,7 @@ class FakeT3Client:
         return proj.to_dict()
 
     async def list_threads(self, project_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        self.calls.append("list_threads")
         return [
             t["thread"]
             for t in self._threads.values()
@@ -58,6 +64,7 @@ class FakeT3Client:
         ][:limit]
 
     async def start_thread(self, project_id: str, message: str, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append("start_thread")
         # Mirror T3Client.start_thread argument checks.
         if bool(kwargs.get("provider")) != bool(kwargs.get("model")):
             raise RuntimeError("`provider` and `model` must be provided together")
@@ -70,9 +77,11 @@ class FakeT3Client:
         return {"threadId": thread_id, "projectId": project_id, "status": "running"}
 
     async def get_thread(self, thread_id: str, *, messages: int = 5) -> dict[str, Any]:
+        self.calls.append("get_thread")
         return self._threads[thread_id]
 
     async def send_message(self, thread_id: str, message: str) -> dict[str, Any]:
+        self.calls.append("send_message")
         self.sent.append((thread_id, message))
         return {"threadId": thread_id, "queued": True}
 
@@ -268,3 +277,194 @@ async def test_allowlist_fails_closed_on_provider(tmp_path: Path) -> None:
     assert start["provider"] == "claudeAgent_team"
     denied = [e for e in lines if e["tool"] == "t3_send_message" and e["decision"] == "deny"]
     assert {e.get("provider") for e in denied} == {"codex_personal", None}
+
+
+@pytest.mark.asyncio
+async def test_mutable_tools_fail_closed_before_t3_client_on_insecure_audit_mode(
+    tmp_path: Path,
+) -> None:
+    allowed_root = tmp_path / "allowed"
+    proj_dir = allowed_root / "proj-a"
+    proj_dir.mkdir(parents=True)
+    state_dir = tmp_path / "state"
+
+    fake_client = FakeT3Client(
+        projects=[ProjectInfo("p-allowed", "Proj A", str(proj_dir))],
+        threads={
+            "th-ok": {
+                "thread": {"threadId": "th-ok", "projectId": "p-allowed", "status": "idle"},
+                "messages": [],
+            }
+        },
+    )
+    settings = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+            "T3_DISPATCHER_STATE_DIR": str(state_dir),
+            "T3_DISPATCHER_INSECURE_NO_AUTH": "true",
+        }
+    )
+    audit = AuditLogger(state_dir)
+    audit.path.write_text("", encoding="utf-8")
+    mcp = create_mcp_server(settings, t3_client=fake_client, audit_logger=audit)
+
+    async with Client(mcp) as client:
+        # A/B: 0644 and 0700 fail closed BEFORE any t3_client invocation across all mutable tools.
+        for bad_mode in (0o644, 0o700):
+            os.chmod(audit.path, bad_mode)
+            for _ in range(2):
+                with pytest.raises(Exception, match="0600"):
+                    await client.call_tool(
+                        "t3_start_thread",
+                        {"project_id": "p-allowed", "message": "should not run"},
+                    )
+            with pytest.raises(Exception, match="0600"):
+                await client.call_tool(
+                    "t3_send_message",
+                    {"thread_id": "th-ok", "message": "should not send"},
+                )
+            with pytest.raises(Exception, match="0600"):
+                await client.call_tool(
+                    "t3_create_project",
+                    {"path": "should-not-create"},
+                )
+
+            assert fake_client.calls == []
+            assert fake_client.started == []
+            assert fake_client.sent == []
+            assert not (allowed_root / "should-not-create").exists()
+            assert audit.path.read_text(encoding="utf-8") == ""
+
+        # C: 0600 succeeds on two consecutive mutable calls and writes 2 audit records.
+        os.chmod(audit.path, 0o600)
+        first = await client.call_tool(
+            "t3_start_thread",
+            {"project_id": "p-allowed", "message": "first ok"},
+        )
+        second = await client.call_tool(
+            "t3_start_thread",
+            {"project_id": "p-allowed", "message": "second ok"},
+        )
+        assert first.data["threadId"] == "thread-1"
+        assert second.data["threadId"] == "thread-2"
+        assert len(fake_client.started) == 2
+
+    lines = [json.loads(line) for line in audit.path.read_text(encoding="utf-8").splitlines() if line]
+    assert len(lines) == 2
+    assert [e["thread_id"] for e in lines] == ["thread-1", "thread-2"]
+    assert all(e["decision"] == "allow" for e in lines)
+
+
+@pytest.mark.asyncio
+async def test_post_execution_audit_failure_reports_executed_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allowed_root = tmp_path / "allowed"
+    proj_dir = allowed_root / "proj-a"
+    proj_dir.mkdir(parents=True)
+    state_dir = tmp_path / "state"
+
+    fake_client = FakeT3Client(
+        projects=[ProjectInfo("p-allowed", "Proj A", str(proj_dir))],
+        threads={
+            "th-ok": {
+                "thread": {"threadId": "th-ok", "projectId": "p-allowed", "status": "idle"},
+                "messages": [],
+            }
+        },
+    )
+    settings = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+            "T3_DISPATCHER_STATE_DIR": str(state_dir),
+            "T3_DISPATCHER_INSECURE_NO_AUTH": "true",
+        }
+    )
+    audit = AuditLogger(state_dir)
+    mcp = create_mcp_server(settings, t3_client=fake_client, audit_logger=audit)
+
+    def fail_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(audit, "record", fail_record)
+
+    async with Client(mcp) as client:
+        with pytest.raises(Exception) as start_exc:
+            await client.call_tool(
+                "t3_start_thread",
+                {"project_id": "p-allowed", "message": "launch once"},
+            )
+        start_msg = str(start_exc.value)
+        assert "executed=True" in start_msg
+        assert "audit_failed=True" in start_msg
+        assert "thread_id=thread-1" in start_msg
+        assert "do not retry blindly" in start_msg.lower()
+        assert len(fake_client.started) == 1
+
+        with pytest.raises(Exception) as send_exc:
+            await client.call_tool(
+                "t3_send_message",
+                {"thread_id": "th-ok", "message": "deliver once"},
+            )
+        send_msg = str(send_exc.value)
+        assert "executed=True" in send_msg
+        assert "audit_failed=True" in send_msg
+        assert "thread_id=th-ok" in send_msg
+        assert "do not retry blindly" in send_msg.lower()
+        assert fake_client.sent == [("th-ok", "deliver once")]
+
+        with pytest.raises(Exception) as create_exc:
+            await client.call_tool(
+                "t3_create_project",
+                {"path": "post-audit-fail"},
+            )
+        create_msg = str(create_exc.value)
+        assert "executed=True" in create_msg
+        assert "audit_failed=True" in create_msg
+        assert "project_id=proj:post-audit-fail" in create_msg
+        assert "do not retry blindly" in create_msg.lower()
+        assert (allowed_root / "post-audit-fail").is_dir()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_mode_change_between_preflight_and_record_reports_post_execution(
+    tmp_path: Path,
+) -> None:
+    allowed_root = tmp_path / "allowed"
+    proj_dir = allowed_root / "proj-a"
+    proj_dir.mkdir(parents=True)
+    state_dir = tmp_path / "state"
+    audit = AuditLogger(state_dir)
+
+    class RacingClient(FakeT3Client):
+        async def start_thread(
+            self, project_id: str, message: str, **kwargs: Any
+        ) -> dict[str, Any]:
+            result = await super().start_thread(project_id, message, **kwargs)
+            os.chmod(audit.path, 0o644)
+            return result
+
+    fake_client = RacingClient(
+        projects=[ProjectInfo("p-allowed", "Proj A", str(proj_dir))],
+        threads={},
+    )
+    settings = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+            "T3_DISPATCHER_STATE_DIR": str(state_dir),
+            "T3_DISPATCHER_INSECURE_NO_AUTH": "true",
+        }
+    )
+    mcp = create_mcp_server(settings, t3_client=fake_client, audit_logger=audit)
+
+    async with Client(mcp) as client:
+        with pytest.raises(Exception) as exc_info:
+            await client.call_tool(
+                "t3_start_thread",
+                {"project_id": "p-allowed", "message": "race condition"},
+            )
+    msg = str(exc_info.value)
+    assert "executed=True" in msg
+    assert "audit_failed=True" in msg
+    assert "thread_id=thread-1" in msg
+    assert len(fake_client.started) == 1

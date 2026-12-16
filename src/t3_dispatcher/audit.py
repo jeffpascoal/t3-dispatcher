@@ -1,3 +1,27 @@
+"""Append-only JSONL audit logging with fail-closed file safety and secret redaction.
+
+Concurrency & durability contract:
+- Cooperative serialization: writes acquire an exclusive advisory lock
+  (``fcntl.flock(..., LOCK_EX)``) on the opened file descriptor before appending
+  and release it in ``finally``. This serializes cooperating threads and
+  processes using ``AuditLogger`` on a local filesystem; it is advisory (does
+  not block non-cooperating external writers) and relies on local ``flock``
+  semantics.
+- Partial writes & interruption: ``record()`` loops over ``os.write()`` via
+  ``memoryview`` until the full JSONL line and trailing newline are written,
+  raising ``OSError`` on zero/short failures. Writes are not fsynced or
+  transactional, so an abrupt crash (``SIGKILL``), ``ENOSPC``, or mid-write I/O
+  failure can leave a truncated trailing line. Mutating handlers must run
+  ``ensure_ready()`` beforehand and surface ``AuditPostExecutionError`` if
+  recording fails after a mutation has already executed.
+- Record size limit: ``AuditLogger`` enforces no hard per-record byte cap on
+  serialized JSONL lines or ``reason`` strings (raw message bodies are never
+  stored—only their SHA-256 digest and byte length; message size limits are
+  enforced upstream by ``ScopePolicy.max_message_bytes``). Records larger than
+  single-write atomic buffers rely on the ``flock`` critical section and write
+  loop to avoid interleaving.
+"""
+
 from __future__ import annotations
 
 import errno
@@ -56,8 +80,52 @@ def redact_reason(text: str) -> str:
     return redacted
 
 
+class AuditPostExecutionError(RuntimeError):
+    """Raised when a mutating operation already executed but final audit logging failed."""
+
+    def __init__(
+        self,
+        *,
+        tool: str,
+        audit_error: Exception,
+        project_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> None:
+        self.tool = tool
+        self.executed = True
+        self.audit_failed = True
+        self.project_id = project_id
+        self.thread_id = thread_id
+        self.audit_error = audit_error
+        safe_err = redact_reason(str(audit_error))
+        self.details: dict[str, Any] = {
+            "tool": tool,
+            "executed": True,
+            "audit_failed": True,
+            "error": safe_err,
+        }
+        parts = ["executed=True", "audit_failed=True"]
+        if project_id is not None:
+            self.details["project_id"] = project_id
+            parts.append(f"project_id={project_id}")
+        if thread_id is not None:
+            self.details["thread_id"] = thread_id
+            parts.append(f"thread_id={thread_id}")
+        meta = ", ".join(parts)
+        super().__init__(
+            f"Post-execution audit failure for {tool}: operation already executed, "
+            f"do not retry blindly ({meta}): {safe_err}"
+        )
+
+
 class AuditLogger:
-    """Append-only JSONL audit logger that never records secrets or raw message bodies."""
+    """Append-only JSONL audit logger that never records secrets or raw message bodies.
+
+    Uses ``O_NOFOLLOW`` + ``fstat`` validation (regular file, ``st_nlink == 1``,
+    current-user ownership, mode ``0600`` or stricter) and cooperative
+    ``fcntl.flock`` locking with a full-write loop; see module docstring for
+    interruption and record-size guarantees.
+    """
 
     def __init__(self, state_dir: Path) -> None:
         self._state_dir = state_dir
@@ -111,8 +179,12 @@ class AuditLogger:
                 raise PermissionError(
                     f"Audit log must not be a hard link: {self._audit_path}"
                 )
+            if st.st_uid != os.geteuid():
+                raise PermissionError(
+                    f"Audit log must be owned by current user: {self._audit_path}"
+                )
             mode = stat.S_IMODE(st.st_mode)
-            if mode & 0o077 != 0:
+            if mode & ~0o600 != 0:
                 raise PermissionError(
                     f"Audit log {self._audit_path} must be mode 0600 or stricter "
                     f"(found {oct(mode)})"
@@ -121,6 +193,12 @@ class AuditLogger:
             os.close(fd)
             raise
         return fd
+
+    def ensure_ready(self) -> None:
+        """Fail-closed preflight validating the audit directory and log before mutations."""
+        self._ensure_dir()
+        fd = self._open_audit_file()
+        os.close(fd)
 
     def record(
         self,
