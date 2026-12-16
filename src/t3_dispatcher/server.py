@@ -19,6 +19,7 @@ from .idempotency import (
     IdempotencyPreEffectError,
     IdempotencyStore,
     IdempotencyUncertainExecutionError,
+    _redact_free_text_metadata_tokens,
     _redact_message_text,
     build_idempotency_scope,
     compute_start_thread_fingerprint,
@@ -26,7 +27,13 @@ from .idempotency import (
     validate_idempotency_key,
 )
 from .policy import PolicyError, ScopePolicy
-from .t3_client import T3Client
+from .t3_client import (
+    T3Client,
+    T3ClientError,
+    _validate_cli_option,
+    _validate_cli_title,
+    _validate_cli_token,
+)
 
 SERVER_INSTRUCTIONS = (
     "Bridge to a local T3 Code server within a configured workspace root. "
@@ -62,6 +69,40 @@ def _extract_thread_id(payload: Any) -> str | None:
     if not thread_id and isinstance(payload.get("thread"), dict):
         thread_id = payload["thread"].get("threadId")
     return str(thread_id) if thread_id else None
+
+
+def _validate_start_thread_cli_args(
+    *,
+    project_id: str,
+    title: str | None,
+    provider: str | None,
+    model: str | None,
+    options: list[str] | None,
+    worktree: str | None,
+    branch: str | None,
+) -> None:
+    """Enforce the #5 CLI argument checks before audit preflight and idempotency reserve."""
+    _validate_cli_token("project_id", project_id)
+    _validate_cli_title(title)
+    if provider is not None:
+        _validate_cli_token("provider", provider)
+    if model is not None:
+        _validate_cli_token("model", model)
+    validated_options = (
+        [_validate_cli_option(opt) for opt in options]
+        if options is not None
+        else []
+    )
+    if worktree is not None:
+        _validate_cli_token("worktree", worktree)
+    if branch is not None:
+        _validate_cli_token("branch", branch)
+    if bool(provider) != bool(model):
+        raise T3ClientError("`provider` and `model` must be provided together")
+    if validated_options and not (provider and model):
+        raise T3ClientError("`options` requires both `provider` and `model`")
+    if branch and not worktree:
+        raise T3ClientError("`branch` requires `worktree`")
 
 
 def create_mcp_server(
@@ -285,15 +326,75 @@ def create_mcp_server(
         """Start a new T3 Code thread in an allowed project and return its metadata."""
         t0 = time.monotonic()
         actor, auth_method, client_id = _current_identity()
-        audit.ensure_ready()
-        replayed = False
         try:
+            _validate_cli_token("project_id", project_id)
             _require_allowed_project(project_id)
             provider, model = policy.resolve_provider(provider, model, options)
             policy.validate_message(message)
+            _validate_start_thread_cli_args(
+                project_id=project_id,
+                title=title,
+                provider=provider,
+                model=model,
+                options=options,
+                worktree=worktree,
+                branch=branch,
+            )
+            validated_key = (
+                validate_idempotency_key(idempotency_key)
+                if idempotency_key is not None
+                else None
+            )
+        except PolicyError as exc:
+            try:
+                audit.record(
+                    tool="t3_start_thread",
+                    actor=actor,
+                    auth_method=auth_method,
+                    project_id=project_id,
+                    provider=provider,
+                    model=model,
+                    decision="deny",
+                    reason=_redact_message_text(str(exc), message),
+                    message=message,
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                )
+            except Exception:
+                pass
+            raise
+        except Exception as exc:
+            safe_reason = _redact_message_text(
+                redact_reason(str(exc)),
+                message,
+                allow_short_substrings=True,
+            )
+            try:
+                audit.record(
+                    tool="t3_start_thread",
+                    actor=actor,
+                    auth_method=auth_method,
+                    project_id=project_id,
+                    provider=provider,
+                    model=model,
+                    decision="error",
+                    reason=safe_reason,
+                    message=message,
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                )
+            except Exception:
+                pass
+            has_unmasked_chain = exc.__cause__ is not None or (
+                exc.__context__ is not None and not exc.__suppress_context__
+            )
+            if safe_reason != str(exc) or has_unmasked_chain:
+                raise RuntimeError(safe_reason) from None
+            raise
 
-            if idempotency_key is None:
-                result = await client.start_thread(
+        audit.ensure_ready()
+        replayed = False
+        try:
+            if validated_key is None:
+                raw_result = await client.start_thread(
                     project_id,
                     message,
                     title=title,
@@ -304,8 +405,12 @@ def create_mcp_server(
                     worktree=worktree,
                     branch=branch,
                 )
+                result = (
+                    _redact_free_text_metadata_tokens(raw_result, message=message)
+                    if isinstance(raw_result, dict)
+                    else raw_result
+                )
             else:
-                validated_key = validate_idempotency_key(idempotency_key)
                 scope_key = build_idempotency_scope(client_id=client_id, actor=actor)
                 fingerprint = compute_start_thread_fingerprint(
                     project_id=project_id,
@@ -327,7 +432,10 @@ def create_mcp_server(
                     )
                     if reservation.status == "replayed":
                         assert reservation.response is not None
-                        result = reservation.response
+                        result = _redact_free_text_metadata_tokens(
+                            reservation.response,
+                            message=message,
+                        )
                         replayed = True
                     else:
                         assert reservation.reservation_id is not None

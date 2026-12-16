@@ -50,7 +50,8 @@ _BEARER_RE = re.compile(r"(?i)\b(bearer[ \t]++)[^\s,;\"']++")
 _KNOWN_TOKEN_RES = (
     re.compile(r"github_pat_[A-Za-z0-9_]++"),
     re.compile(r"gh[pousr]_[A-Za-z0-9_]++"),
-    re.compile(r"sk-(?:ant|proj|live|test|svcacct)-[^\s\"'`]++"),
+    re.compile(r"\bsk-(?:ant|proj|live|test|svcacct)-[^\s\"'`]++"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}+"),
     re.compile(r"AIza[A-Za-z0-9_-]{16,}+"),
     re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
 )
@@ -68,8 +69,8 @@ def message_digest(message: str | None) -> tuple[str | None, int | None]:
     return hashlib.sha256(raw).hexdigest(), len(raw)
 
 
-def redact_reason(text: str) -> str:
-    """Redact credentials from a free-form audit reason using linear regexes."""
+def _redact_reason_once(text: str) -> str:
+    """Apply a single linear redaction pass over a free-form audit reason."""
     redacted = _COOKIE_HEADER_RE.sub(r"\1[REDACTED]", text)
     redacted = _URL_CREDENTIALS_RE.sub(r"\1[REDACTED]@", redacted)
     redacted = _AUTHORIZATION_RE.sub(r"\1[REDACTED]", redacted)
@@ -78,6 +79,17 @@ def redact_reason(text: str) -> str:
         redacted = pattern.sub("[REDACTED_TOKEN]", redacted)
     redacted = _KEY_VALUE_RE.sub(r"\1\2[REDACTED]", redacted)
     return redacted
+
+
+def redact_reason(text: str) -> str:
+    """Redact credentials from a free-form audit reason linearly to a fixed point."""
+    cur = text
+    for _ in range(5):
+        nxt = _redact_reason_once(cur)
+        if nxt == cur:
+            return cur
+        cur = nxt
+    return "[REDACTED]"
 
 
 class AuditPostExecutionError(RuntimeError):

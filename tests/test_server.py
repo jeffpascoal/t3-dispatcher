@@ -14,7 +14,11 @@ from fastmcp.server.auth import AccessToken
 
 from t3_dispatcher.audit import AuditLogger
 from t3_dispatcher.config import Settings
-from t3_dispatcher.idempotency import IdempotencyStore
+from t3_dispatcher.idempotency import (
+    IdempotencyStore,
+    build_idempotency_scope,
+    compute_start_thread_fingerprint,
+)
 from t3_dispatcher.server import create_http_app, create_mcp_server
 from t3_dispatcher.t3_client import ProjectInfo, T3Client
 
@@ -552,8 +556,10 @@ async def test_mutable_tools_fail_closed_before_t3_client_on_insecure_audit_mode
     mcp = create_mcp_server(settings, t3_client=fake_client, audit_logger=audit)
 
     async with Client(mcp) as client:
-        # A/B: 0644 and 0700 fail closed BEFORE any t3_client invocation across all mutable tools.
+        # A/B: 0644 and 0700 fail closed BEFORE any mutating t3_client/CLI call across all mutable tools.
+        # (t3_start_thread validates project scope via read-only find_project_by_id before ensure_ready.)
         for bad_mode in (0o644, 0o700):
+            fake_client.calls.clear()
             os.chmod(audit.path, bad_mode)
             for _ in range(2):
                 with pytest.raises(Exception, match="0600"):
@@ -572,9 +578,10 @@ async def test_mutable_tools_fail_closed_before_t3_client_on_insecure_audit_mode
                     {"path": "should-not-create"},
                 )
 
-            assert fake_client.calls == []
+            assert [c for c in fake_client.calls if c != "find_project_by_id"] == []
             assert fake_client.started == []
             assert fake_client.sent == []
+            assert not (state_dir / "idempotency.jsonl").exists()
             assert not (allowed_root / "should-not-create").exists()
             assert audit.path.read_text(encoding="utf-8") == ""
 
@@ -1998,3 +2005,759 @@ async def test_f7_fastmcp_stderr_audit_and_response_never_leak_prompt_or_secrets
     for blob in (resp_5, audit_text_5, err_5):
         assert secret_prompt not in blob
         assert secret_token not in blob
+
+
+@pytest.mark.asyncio
+async def test_hugo_1_invalid_inputs_fail_before_audit_ensure_ready_and_idempotency_reserve(
+    tmp_path: Path,
+) -> None:
+    allowed_root = tmp_path / "allowed"
+    proj_a = allowed_root / "proj-a"
+    proj_a.mkdir(parents=True)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    fake_client = FakeT3Client(
+        projects=[
+            ProjectInfo("p-allowed-a", "Proj A", str(proj_a)),
+            ProjectInfo("p-outside", "External", str(outside_dir)),
+        ],
+        threads={},
+    )
+    state_dir = tmp_path / "state"
+    settings = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+            "T3_DISPATCHER_STATE_DIR": str(state_dir),
+            "T3_DISPATCHER_DENY_PROVIDERS": "blocked-prov",
+            "T3_DISPATCHER_INSECURE_NO_AUTH": "true",
+        }
+    )
+    audit = AuditLogger(state_dir)
+    store = IdempotencyStore(state_dir)
+    audit.path.write_text("", encoding="utf-8")
+    os.chmod(audit.path, 0o644)
+
+    mcp = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+
+    invalid_cases: list[tuple[dict[str, Any], str]] = [
+        # Disallowed project scope
+        (
+            {
+                "project_id": "p-outside",
+                "message": "deploy",
+                "idempotency_key": "inv-outside",
+            },
+            "outside",
+        ),
+        # Denied provider
+        (
+            {
+                "project_id": "p-allowed-a",
+                "message": "deploy",
+                "provider": "blocked-prov-1",
+                "model": "m-1",
+                "idempotency_key": "inv-provider",
+            },
+            "not allowed",
+        ),
+        # CLI flag injection in title (previously only validated inside T3Client.start_thread)
+        (
+            {
+                "project_id": "p-allowed-a",
+                "message": "deploy",
+                "title": "--evil",
+                "idempotency_key": "inv-title",
+            },
+            "Invalid `title`",
+        ),
+        # CLI flag injection in options (previously only validated inside T3Client.start_thread)
+        (
+            {
+                "project_id": "p-allowed-a",
+                "message": "deploy",
+                "provider": "codex",
+                "model": "gpt-5",
+                "options": ["--evil"],
+                "idempotency_key": "inv-options",
+            },
+            "Invalid `options`",
+        ),
+        # CLI flag injection in project_id, provider, model, worktree, and branch without worktree
+        (
+            {
+                "project_id": "--evil",
+                "message": "deploy",
+                "idempotency_key": "inv-project-flag",
+            },
+            "Invalid `project_id`",
+        ),
+        (
+            {
+                "project_id": "p-allowed-a",
+                "message": "deploy",
+                "provider": "--evil",
+                "model": "gpt-5",
+                "idempotency_key": "inv-provider-flag",
+            },
+            "Invalid `provider`",
+        ),
+        (
+            {
+                "project_id": "p-allowed-a",
+                "message": "deploy",
+                "provider": "codex",
+                "model": "--evil",
+                "idempotency_key": "inv-model-flag",
+            },
+            "Invalid `model`",
+        ),
+        (
+            {
+                "project_id": "p-allowed-a",
+                "message": "deploy",
+                "worktree": "--evil",
+                "idempotency_key": "inv-worktree-flag",
+            },
+            "Invalid `worktree`",
+        ),
+        (
+            {
+                "project_id": "p-allowed-a",
+                "message": "deploy",
+                "branch": "feat/x",
+                "idempotency_key": "inv-branch-no-wt",
+            },
+            "`branch` requires `worktree`",
+        ),
+        # Partial provider/model pair (provider without model)
+        (
+            {
+                "project_id": "p-allowed-a",
+                "message": "deploy",
+                "provider": "codex",
+                "idempotency_key": "inv-provider-no-model",
+            },
+            "requires `model`",
+        ),
+    ]
+
+    async with Client(mcp) as client:
+        for payload, expected_pattern in invalid_cases:
+            calls_before = len(fake_client.calls)
+            with pytest.raises(Exception, match=expected_pattern):
+                await client.call_tool("t3_start_thread", payload)
+            new_calls = fake_client.calls[calls_before:]
+            assert set(new_calls) <= {"find_project_by_id"}
+            if payload["project_id"].startswith("-"):
+                assert new_calls == []
+            assert not store.path.exists()
+            assert fake_client.started == []
+
+        # Valid input with broken audit (0644 and 0700) fails in audit.ensure_ready()
+        # BEFORE store.reserve() and with 0 mutating backend calls.
+        for bad_mode in (0o644, 0o700):
+            os.chmod(audit.path, bad_mode)
+            calls_before = len(fake_client.calls)
+            with pytest.raises(Exception, match="0600"):
+                await client.call_tool(
+                    "t3_start_thread",
+                    {
+                        "project_id": "p-allowed-a",
+                        "message": "valid payload",
+                        "idempotency_key": f"audit-bad-{oct(bad_mode)}",
+                    },
+                )
+            assert fake_client.calls[calls_before:] == ["find_project_by_id"]
+            assert not store.path.exists()
+            assert fake_client.started == []
+
+        # After restoring audit mode 0600, invalid CLI args still fail before store.reserve()
+        # (never creating idempotency.jsonl or sticking a key in_flight), and the key can be
+        # used cleanly once the caller fixes the arguments.
+        os.chmod(audit.path, 0o600)
+        calls_before = len(fake_client.calls)
+        with pytest.raises(Exception, match="Invalid `title`"):
+            await client.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": "deploy",
+                    "title": "--still-evil",
+                    "idempotency_key": "inv-title",
+                },
+            )
+        assert fake_client.calls[calls_before:] == ["find_project_by_id"]
+        assert not store.path.exists()
+        assert fake_client.started == []
+
+        ok = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": "deploy",
+                "title": "Safe title",
+                "idempotency_key": "inv-title",
+            },
+        )
+        assert ok.data["threadId"] == "thread-1"
+        assert len(fake_client.started) == 1
+        assert fake_client.calls.count("start_thread") == 1
+
+
+@pytest.mark.asyncio
+async def test_hugo_2_start_thread_redacts_tokens_in_free_text_title_and_replay_and_jsonl(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+
+    async def token_title_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        fake_client.started.append({"projectId": project_id, "message": message, **kwargs})
+        return {
+            "threadId": "thread-1",
+            "projectId": project_id,
+            "status": "running",
+            "title": "Build ghp_1234567890abcdef Bearer supersecret-token",
+            "thread": {
+                "threadId": "thread-1",
+                "projectId": project_id,
+                "status": "running",
+                "title": "Build ghp_1234567890abcdef Bearer supersecret-token",
+            },
+        }
+
+    fake_client.start_thread = token_title_start_thread  # type: ignore[method-assign]
+    mcp = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+
+    payload = {
+        "project_id": "p-allowed-a",
+        "message": "deploy",
+        "idempotency_key": "hugo-2-token-title",
+    }
+
+    async with Client(mcp) as client:
+        first = await client.call_tool("t3_start_thread", payload)
+        replay = await client.call_tool("t3_start_thread", payload)
+
+    assert len(fake_client.started) == 1
+    assert first.data["threadId"] == "thread-1"
+    assert first.data["projectId"] == "p-allowed-a"
+    assert first.data["thread"]["threadId"] == "thread-1"
+    assert first.data["thread"]["projectId"] == "p-allowed-a"
+    expected_title = "Build [REDACTED_TOKEN] Bearer [REDACTED]"
+    assert first.data["title"] == expected_title
+    assert first.data["thread"]["title"] == expected_title
+    assert "[REDACTED]" in first.data["title"]
+    assert "[REDACTED]" in first.data["thread"]["title"]
+    assert replay.data == first.data
+
+    store_text = store.path.read_text(encoding="utf-8")
+    stored_records = [json.loads(line) for line in store_text.splitlines() if line]
+    completed_records = [rec for rec in stored_records if rec.get("status") == "completed"]
+    assert len(completed_records) == 1
+    assert completed_records[0]["response"]["title"] == expected_title
+    assert completed_records[0]["response"]["thread"]["title"] == expected_title
+    for blob in (json.dumps(first.data), json.dumps(replay.data), store_text):
+        assert "ghp_1234567890abcdef" not in blob
+        assert "supersecret-token" not in blob
+
+
+@pytest.mark.asyncio
+async def test_start_thread_redacts_generic_sk_tokens_preserving_innocent_words_and_ids(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+
+    async def generic_sk_title_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        fake_client.started.append({"projectId": project_id, "message": message, **kwargs})
+        return {
+            "threadId": "thread-1",
+            "projectId": project_id,
+            "status": "running",
+            "title": "Deploy sk-9876543210fedcba sk-genericsecret1234 for task-1234567890abcdef",
+            "thread": {
+                "threadId": "thread-1",
+                "projectId": project_id,
+                "status": "running",
+                "title": "Nested sk-abcdef1234567890 sk-test-abcdef123456 on disk-123456789012",
+            },
+        }
+
+    fake_client.start_thread = generic_sk_title_start_thread  # type: ignore[method-assign]
+    mcp = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+
+    payload = {
+        "project_id": "p-allowed-a",
+        "message": "deploy",
+        "idempotency_key": "r2-generic-sk-title",
+    }
+
+    async with Client(mcp) as client:
+        first = await client.call_tool("t3_start_thread", payload)
+        replay = await client.call_tool("t3_start_thread", payload)
+
+    assert len(fake_client.started) == 1
+    assert first.data["threadId"] == "thread-1"
+    assert first.data["projectId"] == "p-allowed-a"
+    assert first.data["thread"]["threadId"] == "thread-1"
+    assert first.data["thread"]["projectId"] == "p-allowed-a"
+    expected_top_title = "Deploy [REDACTED_TOKEN] [REDACTED_TOKEN] for task-1234567890abcdef"
+    expected_nested_title = "Nested [REDACTED_TOKEN] [REDACTED_TOKEN] on disk-123456789012"
+    assert first.data["title"] == expected_top_title
+    assert first.data["thread"]["title"] == expected_nested_title
+    assert replay.data == first.data
+
+    store_text = store.path.read_text(encoding="utf-8")
+    for blob in (json.dumps(first.data), json.dumps(replay.data), store_text):
+        for secret in (
+            "sk-9876543210fedcba",
+            "sk-genericsecret1234",
+            "sk-abcdef1234567890",
+            "sk-test-abcdef123456",
+        ):
+            assert secret not in blob
+        assert "task-1234567890abcdef" in blob
+        assert "disk-123456789012" in blob
+
+
+@pytest.mark.asyncio
+async def test_start_thread_without_idempotency_key_redacts_tokens_preserving_ids_and_words(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+
+    async def token_title_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        fake_client.started.append({"projectId": project_id, "message": message, **kwargs})
+        return {
+            "threadId": "sk-threadid1234567890",
+            "projectId": project_id,
+            "status": "running",
+            "extraField": "keep-contract",
+            "title": (
+                "Deploy ghp_1234567890abcdef Bearer supersecret-token "
+                "sk-9876543210fedcba task-test-1234 task-1234567890abcdef"
+            ),
+            "thread": {
+                "threadId": "sk-threadid1234567890",
+                "projectId": project_id,
+                "status": "running",
+                "title": (
+                    "Nested ghp_abcdef1234567890 Bearer nested-secret-tok "
+                    "sk-genericsecret1234 task-test-5678 task-1234567890abcdef"
+                ),
+            },
+        }
+
+    fake_client.start_thread = token_title_start_thread  # type: ignore[method-assign]
+    mcp = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+
+    async with Client(mcp) as client:
+        started = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": "deploy without key",
+            },
+        )
+
+    assert len(fake_client.started) == 1
+    assert not store.path.exists()
+    assert started.data["threadId"] == "sk-threadid1234567890"
+    assert started.data["projectId"] == "p-allowed-a"
+    assert started.data["extraField"] == "keep-contract"
+    assert started.data["thread"]["threadId"] == "sk-threadid1234567890"
+    assert started.data["thread"]["projectId"] == "p-allowed-a"
+    assert started.data["title"] == (
+        "Deploy [REDACTED_TOKEN] Bearer [REDACTED] "
+        "[REDACTED_TOKEN] task-test-1234 task-1234567890abcdef"
+    )
+    assert started.data["thread"]["title"] == (
+        "Nested [REDACTED_TOKEN] Bearer [REDACTED] "
+        "[REDACTED_TOKEN] task-test-5678 task-1234567890abcdef"
+    )
+    serialized = json.dumps(started.data)
+    for secret in (
+        "ghp_1234567890abcdef",
+        "supersecret-token",
+        "sk-9876543210fedcba",
+        "ghp_abcdef1234567890",
+        "nested-secret-tok",
+        "sk-genericsecret1234",
+    ):
+        assert secret not in serialized
+    assert "task-test-1234" in serialized
+    assert "task-test-5678" in serialized
+    assert "task-1234567890abcdef" in serialized
+
+
+@pytest.mark.asyncio
+async def test_start_thread_replays_legacy_jsonl_with_redacted_titles_and_zero_start_thread_calls(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+    store.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(store.path.parent, 0o700)
+
+    legacy_prompt = "LEGACY_ECHOED_PROMPT_9911"
+    scope_key = build_idempotency_scope(client_id=None, actor="local-unauthenticated")
+    fp = compute_start_thread_fingerprint(project_id="p-allowed-a", message=legacy_prompt)
+    legacy_entry = {
+        "schema_version": "1.0",
+        "status": "completed",
+        "ts_utc": "2026-01-01T00:00:00.000+00:00",
+        "actor": scope_key,
+        "idempotency_key": "legacy-replay-r3",
+        "project_id": "p-allowed-a",
+        "request_sha256": fp,
+        "response": {
+            "threadId": "sk-threadid1234567890",
+            "projectId": "p-allowed-a",
+            "status": "running",
+            "title": (
+                f"Task {legacy_prompt} ghp_1234567890abcdef Bearer supersecret-token "
+                "sk-9876543210fedcba task-test-1234 task-1234567890abcdef"
+            ),
+            "thread": {
+                "threadId": "sk-threadid1234567890",
+                "projectId": "p-allowed-a",
+                "status": "running",
+                "title": (
+                    f"Nested {legacy_prompt} ghp_abcdef1234567890 Bearer nested-secret-tok "
+                    "sk-genericsecret1234 task-test-5678 task-1234567890abcdef"
+                ),
+            },
+        },
+    }
+    store.path.write_text(
+        json.dumps(legacy_entry, ensure_ascii=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(store.path, 0o600)
+    raw_before = store.path.read_bytes()
+
+    mcp = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+
+    async with Client(mcp) as client:
+        replayed = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": legacy_prompt,
+                "idempotency_key": "legacy-replay-r3",
+            },
+        )
+
+    assert fake_client.calls == ["find_project_by_id"]
+    assert fake_client.started == []
+    assert replayed.data["threadId"] == "sk-threadid1234567890"
+    assert replayed.data["projectId"] == "p-allowed-a"
+    assert replayed.data["thread"]["threadId"] == "sk-threadid1234567890"
+    assert replayed.data["thread"]["projectId"] == "p-allowed-a"
+    assert replayed.data["title"] == (
+        "Task [REDACTED] [REDACTED_TOKEN] Bearer [REDACTED] "
+        "[REDACTED_TOKEN] task-test-1234 task-1234567890abcdef"
+    )
+    assert replayed.data["thread"]["title"] == (
+        "Nested [REDACTED] [REDACTED_TOKEN] Bearer [REDACTED] "
+        "[REDACTED_TOKEN] task-test-5678 task-1234567890abcdef"
+    )
+    serialized = json.dumps(replayed.data)
+    for secret in (
+        legacy_prompt,
+        "ghp_1234567890abcdef",
+        "supersecret-token",
+        "sk-9876543210fedcba",
+        "ghp_abcdef1234567890",
+        "nested-secret-tok",
+        "sk-genericsecret1234",
+    ):
+        assert secret not in serialized
+    assert "task-test-1234" in serialized
+    assert "task-test-5678" in serialized
+    assert "task-1234567890abcdef" in serialized
+    assert store.path.read_bytes() == raw_before
+
+
+@pytest.mark.asyncio
+async def test_start_thread_without_idempotency_key_redacts_echoed_prompt_in_titles(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+    echoed_prompt = "NO_KEY_ECHOED_PROMPT_8842"
+
+    async def echoed_title_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        fake_client.started.append({"projectId": project_id, "message": message, **kwargs})
+        return {
+            "threadId": "sk-threadid1234567890",
+            "projectId": project_id,
+            "status": "running",
+            "extraField": "keep-contract",
+            "title": (
+                f"Task {echoed_prompt} ghp_1234567890abcdef Bearer supersecret-token "
+                "sk-9876543210fedcba task-test-1234 task-1234567890abcdef"
+            ),
+            "thread": {
+                "threadId": "sk-threadid1234567890",
+                "projectId": project_id,
+                "status": "running",
+                "title": (
+                    f"Nested {echoed_prompt} ghp_abcdef1234567890 Bearer nested-secret-tok "
+                    "sk-genericsecret1234 task-test-5678 task-1234567890abcdef"
+                ),
+            },
+        }
+
+    fake_client.start_thread = echoed_title_start_thread  # type: ignore[method-assign]
+    mcp = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+
+    async with Client(mcp) as client:
+        started = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": echoed_prompt,
+            },
+        )
+
+    assert len(fake_client.started) == 1
+    assert not store.path.exists()
+    assert started.data["threadId"] == "sk-threadid1234567890"
+    assert started.data["projectId"] == "p-allowed-a"
+    assert started.data["extraField"] == "keep-contract"
+    assert started.data["thread"]["threadId"] == "sk-threadid1234567890"
+    assert started.data["thread"]["projectId"] == "p-allowed-a"
+    assert started.data["title"] == (
+        "Task [REDACTED] [REDACTED_TOKEN] Bearer [REDACTED] "
+        "[REDACTED_TOKEN] task-test-1234 task-1234567890abcdef"
+    )
+    assert started.data["thread"]["title"] == (
+        "Nested [REDACTED] [REDACTED_TOKEN] Bearer [REDACTED] "
+        "[REDACTED_TOKEN] task-test-5678 task-1234567890abcdef"
+    )
+    serialized = json.dumps(started.data)
+    for secret in (
+        echoed_prompt,
+        "ghp_1234567890abcdef",
+        "supersecret-token",
+        "sk-9876543210fedcba",
+        "ghp_abcdef1234567890",
+        "nested-secret-tok",
+        "sk-genericsecret1234",
+    ):
+        assert secret not in serialized
+    assert "task-test-1234" in serialized
+    assert "task-test-5678" in serialized
+    assert "task-1234567890abcdef" in serialized
+
+
+@pytest.mark.asyncio
+async def test_start_thread_without_idempotency_key_redacts_non_string_title_containers(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+    echoed_prompt = "CONTAINER_ECHO_PROMPT_5519"
+    raw_response: dict[str, Any] = {
+        "threadId": "sk-threadid1234567890",
+        "projectId": "p-allowed-a",
+        "status": "running",
+        "title": [
+            "ghp_1234567890abcdef",
+            f"Echo {echoed_prompt}",
+            1,
+            True,
+            None,
+        ],
+        "thread": {
+            "threadId": "sk-threadid1234567890",
+            "projectId": "p-allowed-a",
+            "status": "running",
+            "title": {
+                "summary": f"Nested {echoed_prompt} sk-genericsecret1234",
+                "count": 5,
+                "ok": False,
+                "empty": None,
+            },
+        },
+    }
+
+    async def container_title_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        fake_client.started.append({"projectId": project_id, "message": message, **kwargs})
+        return raw_response
+
+    fake_client.start_thread = container_title_start_thread  # type: ignore[method-assign]
+    mcp = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+
+    async with Client(mcp) as client:
+        started = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": echoed_prompt,
+            },
+        )
+
+    assert raw_response["title"][0] == "ghp_1234567890abcdef"
+    assert raw_response["title"][1] == f"Echo {echoed_prompt}"
+    assert started.data["threadId"] == "sk-threadid1234567890"
+    assert started.data["projectId"] == "p-allowed-a"
+    assert started.data["thread"]["threadId"] == "sk-threadid1234567890"
+    assert started.data["thread"]["projectId"] == "p-allowed-a"
+    assert started.data["title"] == [
+        "[REDACTED_TOKEN]",
+        "Echo [REDACTED]",
+        1,
+        True,
+        None,
+    ]
+    assert started.data["thread"]["title"] == {
+        "summary": "Nested [REDACTED] [REDACTED_TOKEN]",
+        "count": 5,
+        "ok": False,
+        "empty": None,
+    }
+    serialized = json.dumps(started.data)
+    for secret in (echoed_prompt, "ghp_1234567890abcdef", "sk-genericsecret1234"):
+        assert secret not in serialized
+
+
+@pytest.mark.asyncio
+async def test_r5_start_thread_redacts_literal_redacted_prompt_and_nested_echoes_with_and_without_key(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+
+    async def echoing_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        fake_client.started.append({"projectId": project_id, "message": message, **kwargs})
+        if message == "go [REDACTED] ghp_demo":
+            echoed_title = "go go [REDACTED] ghp_demo ghp_demo"
+        else:
+            echoed_title = f"Task: {message}"
+        return {
+            "threadId": f"thread-{len(fake_client.started)}",
+            "projectId": project_id,
+            "status": "running",
+            "title": echoed_title,
+            "thread": {
+                "threadId": f"thread-{len(fake_client.started)}",
+                "projectId": project_id,
+                "status": "running",
+                "title": echoed_title,
+            },
+        }
+
+    fake_client.start_thread = echoing_start_thread  # type: ignore[method-assign]
+    mcp = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+
+    literal_prompt = "go [REDACTED] now"
+    nested_prompt = "go [REDACTED] ghp_demo"
+
+    async with Client(mcp) as client:
+        # 1. R4-01 without idempotency_key
+        no_key_res = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": literal_prompt,
+            },
+        )
+        assert no_key_res.data["title"] == "Task: [REDACTED]"
+        assert no_key_res.data["thread"]["title"] == "Task: [REDACTED]"
+        assert literal_prompt not in json.dumps(no_key_res.data)
+        assert not store.path.exists()
+
+        # 2. R4-01 with idempotency_key + replay + JSONL persistence
+        key_payload = {
+            "project_id": "p-allowed-a",
+            "message": literal_prompt,
+            "idempotency_key": "r5-literal-redacted",
+        }
+        first_key = await client.call_tool("t3_start_thread", key_payload)
+        replay_key = await client.call_tool("t3_start_thread", key_payload)
+        assert first_key.data["title"] == "Task: [REDACTED]"
+        assert first_key.data["thread"]["title"] == "Task: [REDACTED]"
+        assert replay_key.data == first_key.data
+        assert literal_prompt not in json.dumps(first_key.data)
+        assert literal_prompt not in json.dumps(replay_key.data)
+
+        # 3. R4-02 nested echo with token + idempotency_key + replay
+        nested_payload = {
+            "project_id": "p-allowed-a",
+            "message": nested_prompt,
+            "idempotency_key": "r5-nested-redacted-token",
+        }
+        first_nested = await client.call_tool("t3_start_thread", nested_payload)
+        replay_nested = await client.call_tool("t3_start_thread", nested_payload)
+        assert first_nested.data["title"] == "[REDACTED]"
+        assert first_nested.data["thread"]["title"] == "[REDACTED]"
+        assert replay_nested.data == first_nested.data
+        for blob in (json.dumps(first_nested.data), json.dumps(replay_nested.data)):
+            assert "ghp_demo" not in blob
+            assert "go " not in blob
+
+    assert len(fake_client.started) == 3
+    store_text = store.path.read_text(encoding="utf-8")
+    assert literal_prompt not in store_text
+    assert "ghp_demo" not in store_text
+    assert "go go" not in store_text
+    completed = [
+        json.loads(line)
+        for line in store_text.splitlines()
+        if line and json.loads(line).get("status") == "completed"
+    ]
+    by_key = {rec["idempotency_key"]: rec["response"] for rec in completed}
+    assert by_key["r5-literal-redacted"]["title"] == "Task: [REDACTED]"
+    assert by_key["r5-literal-redacted"]["thread"]["title"] == "Task: [REDACTED]"
+    assert by_key["r5-nested-redacted-token"]["title"] == "[REDACTED]"
+    assert by_key["r5-nested-redacted-token"]["thread"]["title"] == "[REDACTED]"

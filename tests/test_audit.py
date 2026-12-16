@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from t3_dispatcher import audit
 from t3_dispatcher.audit import AuditLogger, redact_reason
 
 
@@ -398,3 +399,138 @@ def test_ensure_ready_validates_symlink_hard_link_and_owner(
     monkeypatch.setattr(os, "geteuid", lambda: real_uid + 1)
     with pytest.raises(PermissionError, match="owned"):
         owner_audit.ensure_ready()
+
+
+def test_redact_reason_redacts_generic_sk_tokens_without_false_positives(
+    tmp_path: Path,
+) -> None:
+    assert redact_reason("sk-1234567890abcdef") == "[REDACTED_TOKEN]"
+    assert redact_reason("task-1234567890abcdef") == "task-1234567890abcdef"
+
+    reason = (
+        "generic=sk-9876543210fedcba "
+        "plain sk-genericsecret1234 "
+        "(sk-abcdef1234567890). "
+        '"sk-test-abcdef123456" '
+        "sk-ant-api03-abcdef123456 "
+        "sk-proj-xyz987654321 "
+        "sk-live-secret123 "
+        "sk-svcacct-secret123 "
+        "keep task-1 disk-1 task-1234567890abcdef disk-123456789012 "
+        "task-test-999999888888 sk-1 sk-SK sk-dev"
+    )
+    redacted = redact_reason(reason)
+
+    for secret in (
+        "sk-9876543210fedcba",
+        "sk-genericsecret1234",
+        "sk-abcdef1234567890",
+        "sk-test-abcdef123456",
+        "sk-ant-api03-abcdef123456",
+        "sk-proj-xyz987654321",
+        "sk-live-secret123",
+        "sk-svcacct-secret123",
+    ):
+        assert secret not in redacted
+
+    assert "generic=[REDACTED_TOKEN]" in redacted
+    assert "plain [REDACTED_TOKEN]" in redacted
+    assert "([REDACTED_TOKEN])." in redacted
+    assert '"[REDACTED_TOKEN]"' in redacted
+
+    for safe in (
+        "task-1",
+        "disk-1",
+        "task-1234567890abcdef",
+        "disk-123456789012",
+        "task-test-999999888888",
+        "sk-1",
+        "sk-SK",
+        "sk-dev",
+    ):
+        assert safe in redacted
+
+    audit = AuditLogger(tmp_path / "state-generic-sk")
+    entry = _record(audit, decision="error", reason=reason)
+    file_text = audit.path.read_text(encoding="utf-8")
+    assert entry["reason"] == redacted
+    assert "sk-9876543210fedcba" not in file_text
+    assert "sk-genericsecret1234" not in file_text
+    assert "task-1234567890abcdef" in file_text
+    assert "disk-123456789012" in file_text
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected", "forbidden"),
+    [
+        (
+            'password="secret")',
+            "password=[REDACTED]",
+            ("secret",),
+        ),
+        (
+            '://password="a b"@example.com',
+            "://[REDACTED]@example.com",
+            ("a b", "password="),
+        ),
+        (
+            'https://password="a b"@example.com/api',
+            "https://[REDACTED]@example.com/api",
+            ("a b", "password="),
+        ),
+        (
+            "AKIA1234567890123456cookie: secret_cookie=123",
+            "[REDACTED_TOKEN]cookie: [REDACTED]",
+            ("AKIA1234567890123456", "secret_cookie", "123"),
+        ),
+        (
+            "AKIA1234567890123456bearer topsecret_tok",
+            "[REDACTED_TOKEN]bearer [REDACTED]",
+            ("AKIA1234567890123456", "topsecret_tok"),
+        ),
+        (
+            "AKIA1234567890123456authorization: Bearer topsecret_auth",
+            "[REDACTED_TOKEN]authorization: [REDACTED]",
+            ("AKIA1234567890123456", "topsecret_auth"),
+        ),
+        (
+            'https://AKIA1234567890123456password="a b"@example.com/path',
+            "https://[REDACTED]@example.com/path",
+            ("AKIA1234567890123456", "a b", "password="),
+        ),
+    ],
+)
+def test_redact_reason_converges_to_idempotent_fixed_point(
+    tmp_path: Path,
+    raw: str,
+    expected: str,
+    forbidden: tuple[str, ...],
+) -> None:
+    once = redact_reason(raw)
+    twice = redact_reason(once)
+
+    assert once == expected
+    assert twice == once
+    for secret in forbidden:
+        assert secret not in once
+
+    audit = AuditLogger(tmp_path / "state-idempotent")
+    entry = _record(audit, decision="error", reason=raw)
+    assert entry["reason"] == once
+    assert redact_reason(entry["reason"]) == entry["reason"]
+    file_text = audit.path.read_text(encoding="utf-8")
+    for secret in forbidden:
+        assert secret not in file_text
+
+
+def test_redact_reason_fails_closed_when_iteration_limit_reached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert redact_reason("[REDACTED]") == "[REDACTED]"
+
+    monkeypatch.setattr(audit, "_redact_reason_once", lambda s: s + "!")
+    result = redact_reason("secret")
+    assert result == "[REDACTED]"
+
+    monkeypatch.undo()
+    assert redact_reason(result) == "[REDACTED]"

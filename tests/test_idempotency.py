@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import stat
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import t3_dispatcher.idempotency as idempotency_mod
 from t3_dispatcher.idempotency import (
     IdempotencyConflictError,
     IdempotencyError,
@@ -20,6 +23,9 @@ from t3_dispatcher.idempotency import (
     IdempotencyStore,
     IdempotencyStoreCorruptedError,
     IdempotencyUncertainExecutionError,
+    _redact_free_text,
+    _redact_free_text_metadata_tokens,
+    _redact_message_text,
     build_idempotency_scope,
     compute_start_thread_fingerprint,
     sanitize_start_thread_response,
@@ -1035,3 +1041,553 @@ def test_f8_parser_rejects_contradictory_and_duplicate_completed_entries(
             store.lookup("actor-a", "req-f8", fp)
         with pytest.raises(IdempotencyStoreCorruptedError, match="completed"):
             store.reserve("actor-a", "req-f8", "p-1", fp)
+
+
+def test_sanitize_start_thread_response_redacts_tokens_in_free_text_and_keeps_structured_ids() -> None:
+    raw = {
+        "threadId": "thread-1",
+        "projectId": "p-allowed-a",
+        "status": "running",
+        "link": "https://example.local/threads/thread-1",
+        "providerInstanceId": "claudeAgent_team",
+        "model": "claude-sonnet-5-5",
+        "title": "Build ghp_1234567890abcdef Bearer supersecret-token",
+        "thread": {
+            "threadId": "thread-1",
+            "projectId": "p-allowed-a",
+            "title": "Nested sk-ant-secret999 token=inline-secret",
+        },
+    }
+    cleaned = sanitize_start_thread_response(raw, message="deploy")
+    assert cleaned["threadId"] == "thread-1"
+    assert cleaned["projectId"] == "p-allowed-a"
+    assert cleaned["status"] == "running"
+    assert cleaned["link"] == "https://example.local/threads/thread-1"
+    assert cleaned["providerInstanceId"] == "claudeAgent_team"
+    assert cleaned["model"] == "claude-sonnet-5-5"
+    assert cleaned["thread"]["threadId"] == "thread-1"
+    assert cleaned["thread"]["projectId"] == "p-allowed-a"
+    serialized = json.dumps(cleaned)
+    for secret in ("ghp_1234567890abcdef", "supersecret-token", "sk-ant-secret999", "inline-secret"):
+        assert secret not in serialized
+
+    # Also ensure prompt+token combinations and prefix-matching short prompts never leak tokens.
+    combo = sanitize_start_thread_response(
+        {
+            "threadId": "thread-2",
+            "projectId": "p-allowed-a",
+            "title": "Task: use ghp_1234567890abcdef now",
+        },
+        message="use ghp_1234567890abcdef now",
+    )
+    assert combo["title"] == "Task: [REDACTED]"
+    assert "ghp_1234567890abcdef" not in combo["title"]
+
+    short_prefix = sanitize_start_thread_response(
+        {
+            "threadId": "thread-3",
+            "projectId": "p-allowed-a",
+            "title": "Bearer supersecret-token",
+        },
+        message="Bearer",
+    )
+    assert "supersecret-token" not in short_prefix["title"]
+    assert "Bearer" not in short_prefix["title"]
+
+
+def test_store_complete_and_record_redact_tokens_in_free_text_metadata_before_persisting(
+    tmp_path: Path,
+) -> None:
+    store = IdempotencyStore(tmp_path / "state-token-redact")
+    fp_complete = compute_start_thread_fingerprint(project_id="p-allowed-a", message="deploy")
+    res = store.reserve("scope-1", "k-complete-redact", "p-allowed-a", fp_complete)
+    assert res.reservation_id is not None
+
+    completed = store.complete(
+        "scope-1",
+        "k-complete-redact",
+        "p-allowed-a",
+        fp_complete,
+        {
+            "threadId": "thread-1",
+            "projectId": "p-allowed-a",
+            "title": "Build ghp_1234567890abcdef Bearer supersecret-token",
+            "thread": {
+                "threadId": "thread-1",
+                "projectId": "p-allowed-a",
+                "title": "Nested ghp_1234567890abcdef Bearer supersecret-token",
+            },
+        },
+        reservation_id=res.reservation_id,
+    )
+    assert completed["threadId"] == "thread-1"
+    assert completed["projectId"] == "p-allowed-a"
+    assert completed["thread"]["threadId"] == "thread-1"
+    assert completed["thread"]["projectId"] == "p-allowed-a"
+
+    replayed = store.reserve("scope-1", "k-complete-redact", "p-allowed-a", fp_complete)
+    assert replayed.status == "replayed"
+    assert replayed.response == completed
+
+    fp_record = compute_start_thread_fingerprint(project_id="p-allowed-a", message="deploy-2")
+    recorded = store.record(
+        "scope-1",
+        "k-record-redact",
+        "p-allowed-a",
+        fp_record,
+        {
+            "threadId": "thread-2",
+            "projectId": "p-allowed-a",
+            "title": "Build ghp_1234567890abcdef Bearer supersecret-token",
+        },
+    )
+    assert recorded["threadId"] == "thread-2"
+    assert recorded["projectId"] == "p-allowed-a"
+
+    store_text = store.path.read_text(encoding="utf-8")
+    for blob in (json.dumps(completed), json.dumps(replayed.response), json.dumps(recorded), store_text):
+        assert "ghp_1234567890abcdef" not in blob
+        assert "supersecret-token" not in blob
+
+
+def test_generic_sk_tokens_redacted_in_sanitize_store_replay_jsonl_and_errors(
+    tmp_path: Path,
+) -> None:
+    # Structured identifiers (threadId/projectId) must never be altered even if sk-prefixed,
+    # while free-text titles redact generic sk-... tokens and keep innocent words intact.
+    structured_check = sanitize_start_thread_response(
+        {
+            "threadId": "sk-threadid1234567890",
+            "projectId": "sk-projectid1234567890",
+            "status": "running",
+            "title": "Run sk-1234567890abcdef for task-1234567890abcdef",
+            "thread": {
+                "threadId": "sk-threadid1234567890",
+                "projectId": "sk-projectid1234567890",
+                "title": "Nested sk-genericsecret1234 on disk-123456789012 task-1",
+            },
+        },
+        message="deploy",
+    )
+    assert structured_check["threadId"] == "sk-threadid1234567890"
+    assert structured_check["projectId"] == "sk-projectid1234567890"
+    assert structured_check["thread"]["threadId"] == "sk-threadid1234567890"
+    assert structured_check["thread"]["projectId"] == "sk-projectid1234567890"
+    assert structured_check["title"] == "Run [REDACTED_TOKEN] for task-1234567890abcdef"
+    assert (
+        structured_check["thread"]["title"]
+        == "Nested [REDACTED_TOKEN] on disk-123456789012 task-1"
+    )
+
+    store = IdempotencyStore(tmp_path / "state-generic-sk")
+    fp = compute_start_thread_fingerprint(project_id="p-allowed-a", message="deploy")
+    res = store.reserve("scope-1", "k-generic-sk", "p-allowed-a", fp)
+    assert res.reservation_id is not None
+
+    completed = store.complete(
+        "scope-1",
+        "k-generic-sk",
+        "p-allowed-a",
+        fp,
+        {
+            "threadId": "thread-1",
+            "projectId": "p-allowed-a",
+            "title": "Run sk-9876543210fedcba sk-genericsecret1234 task-1234567890abcdef",
+            "thread": {
+                "threadId": "thread-1",
+                "projectId": "p-allowed-a",
+                "title": "Nested sk-abcdef1234567890 sk-test-abcdef123456 disk-123456789012",
+            },
+        },
+        reservation_id=res.reservation_id,
+    )
+    replayed = store.reserve("scope-1", "k-generic-sk", "p-allowed-a", fp)
+    assert replayed.status == "replayed"
+    assert replayed.response == completed
+
+    fp_rec = compute_start_thread_fingerprint(project_id="p-allowed-a", message="deploy-rec")
+    recorded = store.record(
+        "scope-1",
+        "k-generic-sk-rec",
+        "p-allowed-a",
+        fp_rec,
+        {
+            "threadId": "thread-2",
+            "projectId": "p-allowed-a",
+            "title": "Direct sk-9876543210fedcba task-1234567890abcdef",
+        },
+    )
+
+    assert completed["title"] == "Run [REDACTED_TOKEN] [REDACTED_TOKEN] task-1234567890abcdef"
+    assert (
+        completed["thread"]["title"]
+        == "Nested [REDACTED_TOKEN] [REDACTED_TOKEN] disk-123456789012"
+    )
+    assert recorded["title"] == "Direct [REDACTED_TOKEN] task-1234567890abcdef"
+
+    store_text = store.path.read_text(encoding="utf-8")
+    for blob in (
+        json.dumps(completed),
+        json.dumps(replayed.response),
+        json.dumps(recorded),
+        store_text,
+    ):
+        for secret in (
+            "sk-9876543210fedcba",
+            "sk-genericsecret1234",
+            "sk-abcdef1234567890",
+            "sk-test-abcdef123456",
+        ):
+            assert secret not in blob
+        assert "task-1234567890abcdef" in blob
+
+    uncertain = IdempotencyUncertainExecutionError(
+        tool="t3_start_thread",
+        idempotency_key="k-err",
+        execution_error=RuntimeError("CLI failed with sk-9876543210fedcba on task-1234567890abcdef"),
+        project_id="p-allowed-a",
+    )
+    post_err = IdempotencyPostExecutionError(
+        tool="t3_start_thread",
+        idempotency_key="k-err",
+        persistence_error=OSError("write failed sk-genericsecret1234 disk-123456789012"),
+        project_id="p-allowed-a",
+        thread_id="thread-1",
+    )
+    assert "sk-9876543210fedcba" not in str(uncertain)
+    assert "[REDACTED_TOKEN]" in str(uncertain)
+    assert "task-1234567890abcdef" in str(uncertain)
+    assert "sk-genericsecret1234" not in str(post_err)
+    assert "[REDACTED_TOKEN]" in str(post_err)
+    assert "disk-123456789012" in str(post_err)
+
+
+def test_legacy_completed_jsonl_record_is_redacted_on_reserve_and_lookup_without_mutating_file(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state-legacy-replay"
+    state_dir.mkdir(mode=0o700)
+    os.chmod(state_dir, 0o700)
+    store = IdempotencyStore(state_dir)
+
+    scope_key = build_idempotency_scope(client_id=None, actor="local-unauthenticated")
+    fp = compute_start_thread_fingerprint(project_id="sk-projectid1234567890", message="deploy")
+    legacy_entry = {
+        "schema_version": "1.0",
+        "status": "completed",
+        "ts_utc": "2026-01-01T00:00:00.000+00:00",
+        "actor": scope_key,
+        "idempotency_key": "legacy-completed-1",
+        "project_id": "sk-projectid1234567890",
+        "request_sha256": fp,
+        "response": {
+            "threadId": "sk-threadid1234567890",
+            "projectId": "sk-projectid1234567890",
+            "status": "running",
+            "title": (
+                "Legacy ghp_1234567890abcdef Bearer supersecret-token "
+                "sk-9876543210fedcba task-test-1234 task-1234567890abcdef"
+            ),
+            "thread": {
+                "threadId": "sk-threadid1234567890",
+                "projectId": "sk-projectid1234567890",
+                "status": "running",
+                "title": (
+                    "Nested ghp_abcdef1234567890 Bearer nested-secret-tok "
+                    "sk-genericsecret1234 task-test-5678 task-1234567890abcdef"
+                ),
+            },
+        },
+    }
+    store.path.write_text(
+        json.dumps(legacy_entry, ensure_ascii=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(store.path, 0o600)
+    raw_before = store.path.read_bytes()
+
+    looked_up = store.lookup(scope_key, "legacy-completed-1", fp)
+    replayed = store.reserve(scope_key, "legacy-completed-1", "sk-projectid1234567890", fp)
+    recorded = store.record(
+        scope_key,
+        "legacy-completed-1",
+        "sk-projectid1234567890",
+        fp,
+        {"threadId": "should-not-replace"},
+    )
+
+    assert looked_up is not None
+    assert replayed.status == "replayed"
+    assert replayed.response is not None
+    assert looked_up == replayed.response == recorded
+
+    expected_top_title = (
+        "Legacy [REDACTED_TOKEN] Bearer [REDACTED] "
+        "[REDACTED_TOKEN] task-test-1234 task-1234567890abcdef"
+    )
+    expected_nested_title = (
+        "Nested [REDACTED_TOKEN] Bearer [REDACTED] "
+        "[REDACTED_TOKEN] task-test-5678 task-1234567890abcdef"
+    )
+    for payload in (looked_up, replayed.response, recorded):
+        assert payload["threadId"] == "sk-threadid1234567890"
+        assert payload["projectId"] == "sk-projectid1234567890"
+        assert payload["thread"]["threadId"] == "sk-threadid1234567890"
+        assert payload["thread"]["projectId"] == "sk-projectid1234567890"
+        assert payload["title"] == expected_top_title
+        assert payload["thread"]["title"] == expected_nested_title
+        blob = json.dumps(payload)
+        for secret in (
+            "ghp_1234567890abcdef",
+            "supersecret-token",
+            "sk-9876543210fedcba",
+            "ghp_abcdef1234567890",
+            "nested-secret-tok",
+            "sk-genericsecret1234",
+        ):
+            assert secret not in blob
+        assert "task-test-1234" in blob
+        assert "task-test-5678" in blob
+        assert "task-1234567890abcdef" in blob
+
+    # Legacy JSONL file must NOT be mutated in-place during read/replay.
+    assert store.path.read_bytes() == raw_before
+
+
+@pytest.mark.parametrize(
+    ("text", "message", "expected"),
+    [
+        ("xx[", "x[", "x[REDACTED]"),
+        ("go [REDACTED]", "go [", "go [REDACTED]"),
+        ("go [REDACTED_TOKEN]", "go [", "go [REDACTED_TOKEN]"),
+        (
+            "RED [REDACTED] [REDACTED_TOKEN] RED",
+            "RED",
+            "[REDACTED] [REDACTED] [REDACTED_TOKEN] [REDACTED]",
+        ),
+        (
+            "TOKEN [REDACTED_TOKEN] TOKEN",
+            "TOKEN",
+            "[REDACTED] [REDACTED_TOKEN] [REDACTED]",
+        ),
+        (
+            "[ [REDACTED] [REDACTED_TOKEN] [",
+            "[",
+            "[REDACTED] [REDACTED] [REDACTED_TOKEN] [REDACTED]",
+        ),
+        (
+            "Task: use ghp_1234567890abcdef now",
+            "use ghp_1234567890abcdef now",
+            "Task: [REDACTED]",
+        ),
+        (
+            "Task: run sk-9876543210fedcba now",
+            "run sk-9876543210fedcba now",
+            "Task: [REDACTED]",
+        ),
+        (
+            "ghp_1234567890abcdef [REDACTED]",
+            "ghp_1234567890abcdef [",
+            "[REDACTED_TOKEN] [REDACTED]",
+        ),
+        (
+            "Run ghp_1234567890abcdef with sk-9876543210fedcba and x[",
+            "x[",
+            "Run [REDACTED_TOKEN] with [REDACTED_TOKEN] and [REDACTED]",
+        ),
+        (
+            "Task: go [REDACTED] now",
+            "go [REDACTED] now",
+            "Task: [REDACTED]",
+        ),
+        (
+            "go go [REDACTED]",
+            "go [REDACTED]",
+            "[REDACTED]",
+        ),
+        (
+            "go go [REDACTED] ghp_demo ghp_demo",
+            "go [REDACTED] ghp_demo",
+            "[REDACTED]",
+        ),
+        (
+            "MYPROMPTsk-9876543210fedcba foo",
+            "MYPROMPT",
+            "[REDACTED][REDACTED_TOKEN] foo",
+        ),
+        (
+            "Bearer supersecret-token",
+            "Bearer",
+            "[REDACTED] [REDACTED]",
+        ),
+    ],
+)
+def test_redact_free_text_is_idempotent_and_preserves_placeholders(
+    text: str,
+    message: str,
+    expected: str,
+) -> None:
+    once = _redact_free_text(text, message=message)
+    twice = _redact_free_text(once, message=message)
+    assert once == expected
+    assert twice == once
+    assert "REDACTED]REDACTED]" not in once
+    assert "REDACTED]REDACTED]" not in twice
+
+
+def test_replace_tokens_linear_never_crosses_placeholder_boundaries_and_collapses_nesting() -> None:
+    assert not hasattr(idempotency_mod, "_replace_outside_placeholders")
+    assert not hasattr(idempotency_mod, "_replace_placeholder_aligned")
+
+    replace_linear = idempotency_mod._replace_tokens_linear
+    contains_linear = idempotency_mod._contains_tokens_linear
+
+    first = replace_linear("xx[", "x[")
+    assert first == "x[REDACTED]"
+    assert replace_linear(first, "x[") == "x[REDACTED]"
+    assert replace_linear("go [REDACTED]", "go [") == "go [REDACTED]"
+    assert replace_linear("go [REDACTED_TOKEN]", "go [") == "go [REDACTED_TOKEN]"
+    assert replace_linear("go go [REDACTED]", "go [REDACTED]") == "[REDACTED]"
+    assert replace_linear("go go go [REDACTED]", "go [REDACTED]") == "[REDACTED]"
+    assert replace_linear("Task: go [REDACTED] now", "go [REDACTED] now") == "Task: [REDACTED]"
+    assert replace_linear("[REDACTED]", "[REDACTED]") == "[REDACTED]"
+
+    assert not contains_linear("go [REDACTED]", "go [")
+    assert not contains_linear("Task: [REDACTED]", "[REDACTED]")
+    assert contains_linear("Task: go [REDACTED] now", "go [REDACTED] now")
+    assert _redact_message_text("Task: go [REDACTED] now", "go [REDACTED] now") == "Task: [REDACTED]"
+    assert _redact_message_text("Fix thread issue", "thread") == "Fix [REDACTED] issue"
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("Task: go [REDACTED] now", "go [REDACTED] now"),
+        ("go go [REDACTED]", "go [REDACTED]"),
+        ("go go go [REDACTED]", "go [REDACTED]"),
+        ("go go [REDACTED] ghp_demo ghp_demo", "go [REDACTED] ghp_demo"),
+        ("MYPROMPTsk-9876543210fedcba foo", "MYPROMPT"),
+        ("MYPROMPTpassword=\"secret\") foo", "MYPROMPT"),
+        ("https://password=\"a b\"@example.com MYPROMPT", "MYPROMPT"),
+        ("AKIA1234567890123456cookie: secret_val", "secret_val"),
+        ("AKIA1234567890123456bearer secret_tok", "MYPROMPT"),
+        ("Bearer supersecret-token", "Bearer"),
+        ("password=supersecret", "password"),
+        ("Cookie: sid=supersecret", "Cookie"),
+        ("sk-9876543210fedcba", "sk-9876"),
+        (" a a [REDACTED]  ", " a [REDACTED] "),
+        ("Fix thread issue", "thread"),
+        ("Work on thread now", "thread"),
+        ("Nested thread", "thread"),
+        ("thread", "thread"),
+        ("[REDACTED]", "[REDACTED]"),
+        ("Task: [REDACTED]", "[REDACTED]"),
+        ("x[REDACTED]y", "x["),
+        ("x[REDACTED_TOKEN]y", "x["),
+    ],
+)
+def test_redact_free_text_idempotency_property(value: str, message: str) -> None:
+    once = _redact_free_text(value, message=message)
+    twice = _redact_free_text(once, message=message)
+    thrice = _redact_free_text(twice, message=message)
+    assert twice == once
+    assert thrice == once
+
+
+def test_replace_tokens_linear_and_redact_free_text_scale_linearly() -> None:
+    replace_linear = idempotency_mod._replace_tokens_linear
+    # Adversarial nested pattern with wide placeholder-rich needle:
+    # O(n * m) slicing blows up while Stack-KMP runs strictly in O(|text| + |needle|).
+    nested_text = ("go " * 10_000) + "[REDACTED]"
+    t0 = time.monotonic()
+    collapsed = replace_linear(nested_text, "go [REDACTED]")
+    t1 = time.monotonic()
+    assert collapsed == "[REDACTED]"
+    assert (t1 - t0) < 2.0
+
+    wide_needle = ("[REDACTED]a" * 500) + "b"
+    wide_text = ("[REDACTED]a" * 10_000) + "c"
+    t2 = time.monotonic()
+    unchanged = _redact_free_text(wide_text, message=wide_needle)
+    t3 = time.monotonic()
+    assert unchanged == wide_text
+    assert _redact_free_text(unchanged, message=wide_needle) == unchanged
+    assert (t3 - t2) < 2.0
+
+
+def test_redact_free_text_metadata_tokens_sanitizes_nested_title_containers_without_mutation() -> None:
+    raw: dict[str, Any] = {
+        "threadId": "sk-threadid1234567890",
+        "projectId": "sk-projectid1234567890",
+        "status": "running",
+        "title": [
+            "ghp_1234567890abcdef",
+            {
+                "summary": (
+                    "Echo ECHO_PROMPT_R3",
+                    "sk-9876543210fedcba",
+                    7,
+                    True,
+                    None,
+                )
+            },
+        ],
+        "thread": {
+            "threadId": "sk-threadid1234567890",
+            "projectId": "sk-projectid1234567890",
+            "title": {
+                "items": [
+                    "Deploy ECHO_PROMPT_R3 with ghp_abcdef1234567890",
+                    "task-1234567890abcdef",
+                ],
+                "count": 2,
+                "ok": False,
+                "empty": None,
+                "ghp_keysecret123456": "sk-genericsecret1234",
+            },
+        },
+    }
+    snapshot = copy.deepcopy(raw)
+
+    cleaned = _redact_free_text_metadata_tokens(raw, message="ECHO_PROMPT_R3")
+
+    assert raw == snapshot
+    assert cleaned["threadId"] == "sk-threadid1234567890"
+    assert cleaned["projectId"] == "sk-projectid1234567890"
+    assert cleaned["status"] == "running"
+    assert cleaned["thread"]["threadId"] == "sk-threadid1234567890"
+    assert cleaned["thread"]["projectId"] == "sk-projectid1234567890"
+    assert cleaned["title"] == [
+        "[REDACTED_TOKEN]",
+        {
+            "summary": (
+                "Echo [REDACTED]",
+                "[REDACTED_TOKEN]",
+                7,
+                True,
+                None,
+            )
+        },
+    ]
+    assert cleaned["thread"]["title"] == {
+        "items": [
+            "Deploy [REDACTED] with [REDACTED_TOKEN]",
+            "task-1234567890abcdef",
+        ],
+        "count": 2,
+        "ok": False,
+        "empty": None,
+        "[REDACTED_TOKEN]": "[REDACTED_TOKEN]",
+    }
+    assert _redact_free_text_metadata_tokens(cleaned, message="ECHO_PROMPT_R3") == cleaned
+    serialized = json.dumps(cleaned)
+    for secret in (
+        "ECHO_PROMPT_R3",
+        "ghp_1234567890abcdef",
+        "sk-9876543210fedcba",
+        "ghp_abcdef1234567890",
+        "ghp_keysecret123456",
+        "sk-genericsecret1234",
+    ):
+        assert secret not in serialized
+    assert "task-1234567890abcdef" in serialized
