@@ -254,6 +254,86 @@ def compute_start_thread_fingerprint(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+_REDACTED_PLACEHOLDER_RE = re.compile(r"(\[REDACTED_TOKEN\]|\[REDACTED\])")
+
+
+def _tokenize_with_placeholders(text: str) -> list[str]:
+    """Split text into atomic tokens where placeholders are indivisible units."""
+    tokens: list[str] = []
+    for idx, part in enumerate(_REDACTED_PLACEHOLDER_RE.split(text)):
+        if idx % 2 == 1:
+            tokens.append(part)
+        elif part:
+            tokens.extend(part)
+    return tokens
+
+
+def _build_lps(pattern: list[str]) -> list[int]:
+    """Build standard KMP longest-prefix-suffix table in O(|pattern|)."""
+    lps = [0] * len(pattern)
+    length = 0
+    for i in range(1, len(pattern)):
+        while length > 0 and pattern[i] != pattern[length]:
+            length = lps[length - 1]
+        if pattern[i] == pattern[length]:
+            length += 1
+            lps[i] = length
+    return lps
+
+
+def _replace_tokens_linear(
+    text: str,
+    needle: str,
+    replacement: str = "[REDACTED]",
+) -> str:
+    """Replace needle in text via Stack-KMP over atomic placeholder tokens in O(|text| + |needle|)."""
+    if not needle or not text:
+        return text
+    pattern = _tokenize_with_placeholders(needle)
+    if not pattern or pattern == [replacement]:
+        return text
+    lps = _build_lps(pattern)
+    m = len(pattern)
+    out_tokens: list[str] = []
+    out_states: list[int] = [0]
+    for tok in _tokenize_with_placeholders(text):
+        pending = [tok]
+        while pending:
+            t = pending.pop()
+            j = out_states[-1]
+            while j > 0 and pattern[j] != t:
+                j = lps[j - 1]
+            if pattern[j] == t:
+                j += 1
+            out_tokens.append(t)
+            out_states.append(j)
+            if j == m:
+                del out_tokens[-m:]
+                del out_states[-m:]
+                pending.append(replacement)
+    return "".join(out_tokens)
+
+
+def _contains_tokens_linear(text: str, needle: str) -> bool:
+    """Check whether atomic-token needle occurs in text via KMP in O(|text| + |needle|)."""
+    if not needle or not text:
+        return False
+    pattern = _tokenize_with_placeholders(needle)
+    if not pattern or pattern == ["[REDACTED]"]:
+        return False
+    lps = _build_lps(pattern)
+    m = len(pattern)
+    j = 0
+    for tok in _tokenize_with_placeholders(text):
+        while j > 0 and pattern[j] != tok:
+            j = lps[j - 1]
+        if pattern[j] == tok:
+            j += 1
+            if j == m:
+                return True
+    return False
+
+
 def _redact_message_text(
     value: str,
     message: str | None,
@@ -266,15 +346,110 @@ def _redact_message_text(
     if redacted == message:
         return "[REDACTED]"
     min_sub_len = 1 if allow_short_substrings else 4
-    if len(message) >= min_sub_len and message in redacted:
-        redacted = redacted.replace(message, "[REDACTED]")
+    if len(message) >= min_sub_len and message != "[REDACTED]":
+        redacted = _replace_tokens_linear(redacted, message)
     stripped = message.strip()
     if stripped and stripped != message:
         if redacted == stripped:
             return "[REDACTED]"
-        if len(stripped) >= min_sub_len and stripped in redacted:
-            redacted = redacted.replace(stripped, "[REDACTED]")
+        if len(stripped) >= min_sub_len and stripped != "[REDACTED]":
+            redacted = _replace_tokens_linear(redacted, stripped)
     return redacted
+
+
+def _redact_free_text(
+    value: str,
+    message: str | None = None,
+    *,
+    allow_short_substrings: bool = True,
+) -> str:
+    """Redact credentials/tokens and any echoed message body linearly to a fixed point."""
+    if not message:
+        return redact_reason(value)
+    stripped = message.strip()
+    if value == message or (stripped and value == stripped):
+        return "[REDACTED]"
+
+    min_sub_len = 1 if allow_short_substrings else 4
+    red_msg = redact_reason(message)
+    all_needles: list[str] = []
+    seen: set[str] = set()
+    for candidate in (message, stripped, red_msg, red_msg.strip()):
+        if (
+            len(candidate) >= min_sub_len
+            and candidate != "[REDACTED]"
+            and candidate not in seen
+        ):
+            seen.add(candidate)
+            all_needles.append(candidate)
+
+    cur = redact_reason(value)
+    if cur == message or (stripped and cur == stripped):
+        return "[REDACTED]"
+    for needle in all_needles:
+        cur = _replace_tokens_linear(cur, needle)
+    cur = redact_reason(cur)
+
+    if cur == message or (stripped and cur == stripped):
+        return "[REDACTED]"
+    if any(_contains_tokens_linear(cur, needle) for needle in all_needles):
+        for needle in all_needles:
+            cur = _replace_tokens_linear(cur, needle)
+        cur = redact_reason(cur)
+        if (
+            cur == message
+            or (stripped and cur == stripped)
+            or any(_contains_tokens_linear(cur, needle) for needle in all_needles)
+        ):
+            return "[REDACTED]"
+    return cur
+
+
+def _redact_free_text_value(
+    value: Any,
+    *,
+    message: str | None = None,
+) -> Any:
+    """Recursively redact strings inside free-text metadata values without mutating input."""
+    if isinstance(value, str):
+        return _redact_free_text(
+            value,
+            message,
+            allow_short_substrings=True,
+        )
+    if isinstance(value, list):
+        return [_redact_free_text_value(item, message=message) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_free_text_value(item, message=message) for item in value)
+    if isinstance(value, dict):
+        return {
+            (
+                _redact_free_text(k, message, allow_short_substrings=True)
+                if isinstance(k, str)
+                else k
+            ): _redact_free_text_value(v, message=message)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _redact_free_text_metadata_tokens(
+    response: dict[str, Any],
+    *,
+    message: str | None = None,
+) -> dict[str, Any]:
+    """Apply token (and optional echoed-message) redaction to free-text metadata fields without altering structured keys."""
+    cleaned = copy.deepcopy(response)
+
+    def _redact_mapping(mapping: dict[str, Any], *, allow_nested_thread: bool) -> None:
+        for key, val in mapping.items():
+            if key == "thread" and allow_nested_thread and isinstance(val, dict):
+                _redact_mapping(val, allow_nested_thread=False)
+            elif key in _FREE_TEXT_THREAD_METADATA_KEYS:
+                mapping[key] = _redact_free_text_value(val, message=message)
+
+    _redact_mapping(cleaned, allow_nested_thread=True)
+    return cleaned
 
 
 def sanitize_start_thread_response(
@@ -282,7 +457,7 @@ def sanitize_start_thread_response(
     *,
     message: str | None = None,
 ) -> dict[str, Any]:
-    """Keep only safe thread metadata fields and redact echoed message bodies in free text."""
+    """Keep only safe thread metadata fields and redact echoed message bodies and tokens in free text."""
     if not isinstance(response, dict):
         raise TypeError("response must be a dict")
 
@@ -296,7 +471,7 @@ def sanitize_start_thread_response(
                 continue
             if isinstance(val, str):
                 if key in _FREE_TEXT_THREAD_METADATA_KEYS:
-                    cleaned[key] = _redact_message_text(
+                    cleaned[key] = _redact_free_text(
                         val,
                         message,
                         allow_short_substrings=True,
@@ -692,7 +867,7 @@ class IdempotencyStore:
                     "Idempotency key is currently in_flight or in an uncertain state; "
                     "reconciliation is required before retrying"
                 )
-            return copy.deepcopy(existing["response"])
+            return _redact_free_text_metadata_tokens(existing["response"])
 
     def reserve(
         self,
@@ -717,7 +892,7 @@ class IdempotencyStore:
                 if existing["status"] == "completed":
                     return ReserveResult(
                         status="replayed",
-                        response=copy.deepcopy(existing["response"]),
+                        response=_redact_free_text_metadata_tokens(existing["response"]),
                     )
                 raise IdempotencyInFlightError(
                     "Idempotency key is currently in_flight or in an uncertain state; "
@@ -769,7 +944,7 @@ class IdempotencyStore:
                     existing["request_sha256"] == request_sha256
                     and existing.get("reservation_id") == reservation_id
                 ):
-                    return copy.deepcopy(existing["response"])
+                    return _redact_free_text_metadata_tokens(existing["response"])
                 raise RuntimeError(
                     "Cannot complete idempotency reservation: key is already completed with different state"
                 )
@@ -782,6 +957,7 @@ class IdempotencyStore:
                     "Cannot complete idempotency reservation: mismatched active reservation state"
                 )
 
+            safe_response = _redact_free_text_metadata_tokens(response)
             entry = {
                 "schema_version": "1.0",
                 "status": "completed",
@@ -791,10 +967,10 @@ class IdempotencyStore:
                 "idempotency_key": validated_key,
                 "project_id": project_id,
                 "request_sha256": request_sha256,
-                "response": copy.deepcopy(response),
+                "response": safe_response,
             }
             self._append_entry_locked(fd, entry)
-            return copy.deepcopy(response)
+            return copy.deepcopy(safe_response)
 
     def abort(
         self,
@@ -873,8 +1049,9 @@ class IdempotencyStore:
                         "Idempotency key is currently in_flight or in an uncertain state; "
                         "reconciliation is required before retrying"
                     )
-                return copy.deepcopy(existing["response"])
+                return _redact_free_text_metadata_tokens(existing["response"])
 
+            safe_response = _redact_free_text_metadata_tokens(response)
             entry = {
                 "schema_version": "1.0",
                 "status": "completed",
@@ -883,10 +1060,10 @@ class IdempotencyStore:
                 "idempotency_key": validated_key,
                 "project_id": project_id,
                 "request_sha256": request_sha256,
-                "response": copy.deepcopy(response),
+                "response": safe_response,
             }
             self._append_entry_locked(fd, entry)
-            return copy.deepcopy(response)
+            return copy.deepcopy(safe_response)
 
     @asynccontextmanager
     async def key_lock(self, actor: str, idempotency_key: str) -> AsyncIterator[None]:
