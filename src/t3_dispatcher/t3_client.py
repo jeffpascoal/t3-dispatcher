@@ -1,13 +1,383 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import math
 import os
+import selectors
 import shutil
+import signal
 import sqlite3
+import subprocess
+import threading
+import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+_ALLOWED_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH", "HOME", "USER", "LOGNAME",
+        "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+        "TMPDIR", "XDG_RUNTIME_DIR",
+    }
+)
+
+_TERM_GRACE_SECONDS: float = 0.5
+
+
+def _build_subprocess_env(
+    t3_home: Path, source_env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    source = os.environ if source_env is None else source_env
+    env = {k: v for k, v in source.items() if k in _ALLOWED_SUBPROCESS_ENV_KEYS}
+    env["T3CODE_HOME"] = str(t3_home)
+    return env
+
+
+def _validate_timeout_seconds(timeout_seconds: object) -> float:
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+        raise ValueError("timeout_seconds must be a positive finite number")
+    try:
+        timeout_float = float(timeout_seconds)
+    except OverflowError as exc:
+        raise ValueError(
+            "timeout_seconds must be a positive finite number within float range"
+        ) from exc
+    if not math.isfinite(timeout_float) or timeout_float <= 0:
+        raise ValueError("timeout_seconds must be a positive finite number")
+    return timeout_float
+
+
+def _is_valid_pgid(pid: object) -> bool:
+    return (
+        isinstance(pid, int)
+        and not isinstance(pid, bool)
+        and pid > 0
+        and hasattr(os, "killpg")
+    )
+
+
+def _close_stream(stream: Any) -> None:
+    if stream is not None:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _close_popen_pipes(proc: subprocess.Popen[Any]) -> None:
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        _close_stream(stream)
+
+
+def _signal_process_group(proc: subprocess.Popen[Any], sig: int) -> None:
+    if _is_valid_pgid(proc.pid):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+        return
+    try:
+        proc.terminate() if sig == signal.SIGTERM else proc.kill()
+    except ProcessLookupError:
+        pass
+
+
+_PROC_STAT_MISSING = "missing"
+_PROC_STAT_ERROR = "error"
+
+
+def _read_proc_stat_fields(pid: int) -> list[str] | str:
+    try:
+        content = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        if isinstance(exc, (FileNotFoundError, ProcessLookupError)) or exc.errno in (
+            errno.ENOENT,
+            errno.ESRCH,
+        ):
+            return _PROC_STAT_MISSING
+        return _PROC_STAT_ERROR
+    rparen = content.rfind(")")
+    if rparen == -1:
+        return _PROC_STAT_ERROR
+    fields = content[rparen + 2 :].split()
+    return fields if fields else _PROC_STAT_ERROR
+
+
+def _child_exit_status_no_reap(proc: subprocess.Popen[Any]) -> bool | None:
+    """Return True if child exited, False if still running, or None if unknown (no reap)."""
+    if proc.returncode is not None:
+        return True
+    waitid = getattr(os, "waitid", None)
+    if callable(waitid) and all(
+        hasattr(os, attr) for attr in ("P_PID", "WEXITED", "WNOHANG", "WNOWAIT")
+    ):
+        try:
+            flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+            info = waitid(os.P_PID, proc.pid, flags)
+            return info is not None and getattr(info, "si_pid", None) == proc.pid
+        except ChildProcessError:
+            return True
+        except OSError as exc:
+            if exc.errno != errno.ENOSYS:
+                raise
+    fields = _read_proc_stat_fields(proc.pid)
+    if isinstance(fields, list):
+        return fields[0] in ("Z", "X")
+    return None
+
+
+def _has_other_proc_group_members(pgid: int, *, exclude_pid: int) -> bool | None:
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    inconclusive = False
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == exclude_pid:
+            continue
+        fields = _read_proc_stat_fields(pid)
+        if fields == _PROC_STAT_MISSING:
+            continue
+        if not isinstance(fields, list) or len(fields) < 3:
+            inconclusive = True
+            continue
+        try:
+            pgrp = int(fields[2])
+        except ValueError:
+            inconclusive = True
+            continue
+        if pgrp == pgid and fields[0] not in ("Z", "X"):
+            return True
+    return None if inconclusive else False
+
+
+def _process_group_alive(
+    pgid: int, *, leader_pid: int, leader_exited: bool
+) -> bool:
+    if not _is_valid_pgid(pgid):
+        return not leader_exited
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    if not leader_exited:
+        return True
+    others = _has_other_proc_group_members(pgid, exclude_pid=leader_pid)
+    return True if others is None else others
+
+
+def _wait_until_group_dead(proc: subprocess.Popen[Any], timeout: float) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        child_exited = _child_exit_status_no_reap(proc)
+        if child_exited is True and not _process_group_alive(
+            proc.pid, leader_pid=proc.pid, leader_exited=True
+        ):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.01, remaining))
+
+
+def _wait_until_pgid_gone(pgid: int, timeout: float) -> bool:
+    if not _is_valid_pgid(pgid):
+        return True
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.01, remaining))
+
+
+def _communicate_thread(
+    proc: subprocess.Popen[bytes],
+    stdin_bytes: bytes | None,
+    stop_event: threading.Event,
+    poll_lock: threading.Lock,
+    loop: asyncio.AbstractEventLoop,
+    done_future: asyncio.Future[tuple[bytes, bytes]],
+) -> None:
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    error: BaseException | None = None
+    stdin_view = memoryview(stdin_bytes) if stdin_bytes is not None else None
+    try:
+        with selectors.DefaultSelector() as selector:
+            stdin_offset = 0
+            if proc.stdin is not None:
+                if not stdin_view:
+                    _close_stream(proc.stdin)
+                else:
+                    os.set_blocking(proc.stdin.fileno(), False)
+                    selector.register(proc.stdin.fileno(), selectors.EVENT_WRITE, None)
+
+            for stream, chunks in ((proc.stdout, stdout_chunks), (proc.stderr, stderr_chunks)):
+                if stream is not None:
+                    os.set_blocking(stream.fileno(), False)
+                    selector.register(stream.fileno(), selectors.EVENT_READ, chunks)
+
+            while selector.get_map() and not stop_event.is_set():
+                for key, _ in selector.select(timeout=0.05):
+                    fd = key.fd
+                    if key.data is None:  # stdin write
+                        assert stdin_view is not None
+                        try:
+                            stdin_offset += os.write(fd, stdin_view[stdin_offset:])
+                        except (BlockingIOError, InterruptedError):
+                            continue
+                        except (BrokenPipeError, OSError):
+                            selector.unregister(fd)
+                            _close_stream(proc.stdin)
+                            continue
+                        if stdin_offset >= len(stdin_view):
+                            selector.unregister(fd)
+                            _close_stream(proc.stdin)
+                    else:  # stdout / stderr read
+                        try:
+                            chunk = os.read(fd, 65536)
+                        except (BlockingIOError, InterruptedError):
+                            continue
+                        except OSError:
+                            selector.unregister(fd)
+                            continue
+                        if not chunk:
+                            selector.unregister(fd)
+                        else:
+                            key.data.append(chunk)
+
+        while not stop_event.is_set():
+            status = _child_exit_status_no_reap(proc)
+            if status is True:
+                break
+            if status is None:
+                with poll_lock:
+                    if stop_event.is_set():
+                        break
+                    if proc.poll() is not None:
+                        break
+                stop_event.wait(0.01)
+                continue
+            stop_event.wait(0.005)
+    except BaseException as exc:
+        error = exc
+    finally:
+        if stdin_view is not None:
+            stdin_view.release()
+        if not stop_event.is_set():
+
+            def _resolve() -> None:
+                if not done_future.done():
+                    if error is not None:
+                        done_future.set_exception(error)
+                    else:
+                        done_future.set_result(
+                            (b"".join(stdout_chunks), b"".join(stderr_chunks))
+                        )
+
+            try:
+                loop.call_soon_threadsafe(_resolve)
+            except RuntimeError:
+                pass
+
+
+def _terminate_and_reap_process_group(
+    proc: subprocess.Popen[Any],
+    *,
+    comm_thread: threading.Thread | None = None,
+    stop_event: threading.Event | None = None,
+    term_sent: bool = False,
+    grace_seconds: float | None = None,
+    kill_wait_timeout: float = 5.0,
+) -> None:
+    effective_grace = (
+        _TERM_GRACE_SECONDS if grace_seconds is None else max(0.0, float(grace_seconds))
+    )
+    if stop_event is not None:
+        stop_event.set()
+    try:
+        if not term_sent:
+            _signal_process_group(proc, signal.SIGTERM)
+        if not _wait_until_group_dead(proc, effective_grace):
+            _signal_process_group(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=max(1.0, kill_wait_timeout))
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            _wait_until_pgid_gone(proc.pid, kill_wait_timeout)
+    finally:
+        if stop_event is not None:
+            stop_event.set()
+        if comm_thread is not None and comm_thread.is_alive():
+            comm_thread.join(timeout=max(1.0, kill_wait_timeout))
+        if proc.returncode is None:
+            try:
+                proc.wait(timeout=max(1.0, kill_wait_timeout))
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        _close_popen_pipes(proc)
+
+
+def _start_cleanup_thread(
+    loop: asyncio.AbstractEventLoop,
+    proc: subprocess.Popen[Any],
+    *,
+    comm_thread: threading.Thread,
+    stop_event: threading.Event,
+    grace_seconds: float | None = None,
+) -> asyncio.Future[None]:
+    cleanup_done: asyncio.Future[None] = loop.create_future()
+
+    def _runner() -> None:
+        try:
+            _terminate_and_reap_process_group(
+                proc,
+                comm_thread=comm_thread,
+                stop_event=stop_event,
+                term_sent=True,
+                grace_seconds=grace_seconds,
+            )
+        finally:
+            try:
+                loop.call_soon_threadsafe(
+                    lambda: None if cleanup_done.done() else cleanup_done.set_result(None)
+                )
+            except RuntimeError:
+                pass
+
+    cleanup_thread = threading.Thread(
+        target=_runner, name=f"t3-cli-cleanup-{proc.pid}", daemon=False
+    )
+    try:
+        cleanup_thread.start()
+    except BaseException:
+        _terminate_and_reap_process_group(
+            proc,
+            comm_thread=comm_thread,
+            stop_event=stop_event,
+            term_sent=True,
+            grace_seconds=grace_seconds,
+        )
+        raise
+    return cleanup_done
 
 
 class T3ClientError(RuntimeError):
@@ -139,8 +509,9 @@ class T3Client:
         *,
         t3_home: Path,
         t3_bin: Path | None = None,
-        timeout_seconds: int = 60,
+        timeout_seconds: float = 60,
     ) -> None:
+        _validate_timeout_seconds(timeout_seconds)
         self._t3_home = t3_home.expanduser().resolve()
         self._explicit_bin = t3_bin
         self._timeout_seconds = timeout_seconds
@@ -214,35 +585,87 @@ class T3Client:
         *,
         stdin_bytes: bytes | None = None,
     ) -> str:
+        timeout_float = _validate_timeout_seconds(self._timeout_seconds)
         binary = self.resolve_binary()
         cmd = [str(binary), *args]
-        env = dict(os.environ)
-        env["T3CODE_HOME"] = str(self._t3_home)
+        env = _build_subprocess_env(self._t3_home)
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=(
+                    subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL
+                ),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError as exc:
+            raise T3ClientError(f"Failed to execute T3 CLI: {exc}") from exc
+
+        loop = asyncio.get_running_loop()
+        done_future: asyncio.Future[tuple[bytes, bytes]] = loop.create_future()
+        stop_event = threading.Event()
+        poll_lock = threading.Lock()
+        comm_thread = threading.Thread(
+            target=_communicate_thread,
+            args=(proc, stdin_bytes, stop_event, poll_lock, loop, done_future),
+            name=f"t3-cli-io-{proc.pid}",
+            daemon=True,
         )
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(input=stdin_bytes),
-                timeout=self._timeout_seconds,
+            comm_thread.start()
+        except BaseException:
+            _terminate_and_reap_process_group(
+                proc,
+                comm_thread=None,
+                stop_event=stop_event,
+                term_sent=False,
             )
-        except asyncio.TimeoutError as exc:
-            proc.kill()
-            await proc.communicate()
-            raise T3ClientError(
-                f"T3 CLI timed out after {self._timeout_seconds}s"
-            ) from exc
+            raise
+
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                done_future, timeout=timeout_float
+            )
+        except BaseException as exc:
+            with poll_lock:
+                stop_event.set()
+            _signal_process_group(proc, signal.SIGTERM)
+            cleanup_done = _start_cleanup_thread(
+                loop, proc, comm_thread=comm_thread, stop_event=stop_event
+            )
+            if isinstance(exc, asyncio.TimeoutError):
+                await cleanup_done
+                raise T3ClientError(
+                    f"T3 CLI timed out after {self._timeout_seconds}s"
+                ) from exc
+            if isinstance(exc, asyncio.CancelledError):
+                await cleanup_done
+            raise
+
+        try:
+            returncode = proc.returncode
+            if returncode is None:
+                if _child_exit_status_no_reap(proc) is True:
+                    returncode = proc.poll()
+                if returncode is None:
+                    returncode = await asyncio.to_thread(proc.wait)
+            if comm_thread.is_alive():
+                await asyncio.to_thread(comm_thread.join)
+        finally:
+            if comm_thread.is_alive():
+                stop_event.set()
+                comm_thread.join(timeout=1.0)
+            _close_popen_pipes(proc)
 
         stdout = stdout_b.decode("utf-8", errors="replace")
         stderr = stderr_b.decode("utf-8", errors="replace")
-        if proc.returncode != 0:
-            detail = (stderr.strip() or stdout.strip() or f"exit code {proc.returncode}")
-            raise T3ClientError(f"T3 CLI failed ({proc.returncode}): {detail[:500]}")
+        if returncode != 0:
+            detail = stderr.strip() or stdout.strip() or f"exit code {returncode}"
+            raise T3ClientError(f"T3 CLI failed ({returncode}): {detail[:500]}")
         return stdout
 
     async def create_project(
