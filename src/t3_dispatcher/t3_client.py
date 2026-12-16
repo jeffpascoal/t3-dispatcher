@@ -80,6 +80,57 @@ def _parse_json_output(raw: str, *, context: str) -> Any:
         raise T3ClientError(f"Invalid JSON output from `{context}`: {text[:300]}")
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _validate_cli_token(name: str, value: str) -> str:
+    """Validate a single-token CLI argument (IDs, provider, model, worktree, branch)."""
+    if not isinstance(value, str) or not value:
+        raise T3ClientError(f"Invalid `{name}`: must be a non-empty string")
+    if _has_control_chars(value):
+        raise T3ClientError(f"Invalid `{name}`: must not contain control characters")
+    if not value.strip() or any(ch.isspace() for ch in value):
+        raise T3ClientError(f"Invalid `{name}`: must not contain whitespace")
+    if value.startswith("-"):
+        raise T3ClientError(f"Invalid `{name}`: must not start with '-'")
+    return value
+
+
+def _validate_cli_title(value: str | None) -> str | None:
+    """Validate an optional `--title` argument."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise T3ClientError("Invalid `title`: must be a string")
+    if _has_control_chars(value):
+        raise T3ClientError("Invalid `title`: must not contain control characters")
+    if value == "":
+        return None
+    if not value.strip():
+        raise T3ClientError("Invalid `title`: must not be only whitespace")
+    if value.startswith("-") or value.lstrip().startswith("-"):
+        raise T3ClientError("Invalid `title`: must not start with '-'")
+    return value
+
+
+def _validate_cli_option(value: str) -> str:
+    """Validate a single `--option` item (e.g. `effort=high`)."""
+    if not isinstance(value, str) or not value:
+        raise T3ClientError("Invalid `options` item: must be a non-empty string")
+    if _has_control_chars(value):
+        raise T3ClientError("Invalid `options` item: must not contain control characters")
+    if not value.strip():
+        raise T3ClientError("Invalid `options` item: must not be only whitespace")
+    if value != value.strip():
+        raise T3ClientError(
+            "Invalid `options` item: must not have leading or trailing whitespace"
+        )
+    if value.startswith("-"):
+        raise T3ClientError("Invalid `options` item: must not start with '-'")
+    return value
+
+
 class T3Client:
     """Thin adapter over the local T3 Code SQLite projection and CLI."""
 
@@ -201,16 +252,25 @@ class T3Client:
         title: str | None = None,
         create_directory: bool = True,
     ) -> dict[str, Any]:
+        validated_title = _validate_cli_title(title)
+        if _has_control_chars(str(workspace_root)):
+            raise T3ClientError(
+                "Invalid `workspace_root`: must not contain control characters"
+            )
         resolved = workspace_root.resolve()
+        resolved_str = str(resolved)
+        if _has_control_chars(resolved_str) or resolved_str.startswith("-"):
+            raise T3ClientError("Invalid `workspace_root`: contains forbidden characters")
+
         if create_directory:
             resolved.mkdir(parents=True, exist_ok=True)
         elif not resolved.is_dir():
             raise T3ClientError(f"Directory does not exist: {resolved}")
 
         args = ["project", "add", "--base-dir", str(self._t3_home)]
-        if title:
-            args.extend(["--title", title])
-        args.append(str(resolved))
+        if validated_title:
+            args.extend(["--title", validated_title])
+        args.append(resolved_str)
 
         raw_out = await self._run_cli(args)
 
@@ -222,14 +282,15 @@ class T3Client:
                 continue
 
         return {
-            "workspaceRoot": str(resolved),
-            "title": title or resolved.name,
+            "workspaceRoot": resolved_str,
+            "title": validated_title or resolved.name,
             "rawOutput": raw_out.strip(),
         }
 
     async def list_threads(
         self, project_id: str, *, limit: int = 20
     ) -> list[dict[str, Any]]:
+        project_id = _validate_cli_token("project_id", project_id)
         stdout = await self._run_cli(
             [
                 "thread",
@@ -259,21 +320,35 @@ class T3Client:
         worktree: str | None = None,
         branch: str | None = None,
     ) -> dict[str, Any]:
+        project_id = _validate_cli_token("project_id", project_id)
+        validated_title = _validate_cli_title(title)
+        if provider is not None:
+            provider = _validate_cli_token("provider", provider)
+        if model is not None:
+            model = _validate_cli_token("model", model)
+        validated_options = (
+            [_validate_cli_option(opt) for opt in options] if options is not None else []
+        )
+        if worktree is not None:
+            worktree = _validate_cli_token("worktree", worktree)
+        if branch is not None:
+            branch = _validate_cli_token("branch", branch)
+
         if bool(provider) != bool(model):
             raise T3ClientError("`provider` and `model` must be provided together")
-        if options and not (provider and model):
+        if validated_options and not (provider and model):
             raise T3ClientError("`options` requires both `provider` and `model`")
         if branch and not worktree:
             raise T3ClientError("`branch` requires `worktree`")
 
         args = ["thread", "start", "--base-dir", str(self._t3_home)]
-        if title:
-            args.extend(["--title", title])
+        if validated_title:
+            args.extend(["--title", validated_title])
         if generate_title:
             args.append("--generate-title")
         if provider and model:
             args.extend(["--provider", provider, "--model", model])
-        for opt in options or []:
+        for opt in validated_options:
             args.extend(["--option", opt])
         if worktree:
             args.extend(["--worktree", worktree])
@@ -300,6 +375,7 @@ class T3Client:
         return data
 
     async def send_message(self, thread_id: str, message: str) -> dict[str, Any]:
+        thread_id = _validate_cli_token("thread_id", thread_id)
         stdout = await self._run_cli(
             [
                 "thread",
@@ -318,6 +394,7 @@ class T3Client:
         return data
 
     async def get_thread(self, thread_id: str, *, messages: int = 5) -> dict[str, Any]:
+        thread_id = _validate_cli_token("thread_id", thread_id)
         clamped = max(0, min(messages, 50))
         stdout = await self._run_cli(
             [

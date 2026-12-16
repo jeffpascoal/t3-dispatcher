@@ -326,12 +326,27 @@ def create_mcp_server(
         actor, auth_method = _current_actor()
         project_id: str | None = None
         try:
-            data = await client.get_thread(thread_id, messages=messages)
-            thread = data.get("thread") if isinstance(data, dict) else None
-            project_id = thread.get("projectId") if isinstance(thread, dict) else None
-            if not project_id:
+            meta = await client.get_thread(thread_id, messages=0)
+            thread = meta.get("thread") if isinstance(meta, dict) else None
+            raw_project_id = thread.get("projectId") if isinstance(thread, dict) else None
+            if not isinstance(raw_project_id, str) or not raw_project_id.strip():
                 raise PolicyError("Thread does not belong to an allowed project")
+            project_id = raw_project_id
             _require_allowed_project(project_id)
+
+            if messages <= 0:
+                data = meta
+            else:
+                data = await client.get_thread(thread_id, messages=messages)
+                data_thread = data.get("thread") if isinstance(data, dict) else None
+                data_project_id = (
+                    data_thread.get("projectId") if isinstance(data_thread, dict) else None
+                )
+                if data_project_id != project_id:
+                    raise PolicyError(
+                        "Thread projectId changed during read; refusing to return messages"
+                    )
+
             audit.record(
                 tool="t3_get_thread",
                 actor=actor,

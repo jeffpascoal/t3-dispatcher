@@ -5,14 +5,20 @@ Wants=t3code.service
 
 [Service]
 Type=simple
-WorkingDirectory=%h
+WorkingDirectory=%h/projetos/pessoal/t3-dispatcher
 EnvironmentFile=%h/.config/t3-dispatcher/env
-ExecStart=%h/projects/t3-dispatcher/.venv/bin/t3-dispatcher
+UnsetEnvironment=PYTHONPATH PYTHONSTARTUP PYTHONHOME PYTHONUSERBASE PYTHONINSPECT LD_PRELOAD LD_LIBRARY_PATH
+# -I (isolated mode) implies -E (ignore PYTHON* env vars), -s (no user site-packages),
+# and -P (no cwd on sys.path) while preserving the .venv site-packages; -B skips .pyc writes.
+ExecStart=%h/projetos/pessoal/t3-dispatcher/.venv/bin/python -I -B -m t3_dispatcher
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes
-PrivateTmp=yes
+RuntimeDirectory=t3-dispatcher
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=%t/t3-dispatcher
 UMask=0077
+LimitCORE=0
 
 [Install]
 WantedBy=default.target
