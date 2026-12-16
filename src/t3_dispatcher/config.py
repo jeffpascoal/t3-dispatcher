@@ -13,7 +13,9 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
 def _load_env_file(raw_path: str) -> dict[str, str | None]:
-    env_path = Path(raw_path.strip()).expanduser()
+    if not raw_path or not raw_path.strip():
+        raise ValueError("T3_DISPATCHER_ENV_FILE must not be empty")
+    env_path = Path(raw_path).expanduser()
     try:
         fd = os.open(
             env_path,

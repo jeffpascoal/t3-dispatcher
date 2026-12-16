@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import signal
+import time
 from pathlib import Path
 
 import pytest
@@ -96,6 +98,94 @@ def test_env_file_directory_rejected(tmp_path: Path) -> None:
     os.chmod(directory, 0o700)
     with pytest.raises(PermissionError, match="regular file"):
         Settings.from_env({"T3_DISPATCHER_ENV_FILE": str(directory)})
+
+
+def test_env_file_fifo_rejected_without_blocking(tmp_path: Path) -> None:
+    fifo = tmp_path / "env.fifo"
+    os.mkfifo(fifo, 0o600)
+    os.chmod(fifo, 0o600)
+
+    def _timeout_handler(signum: int, frame: object) -> None:
+        raise TimeoutError("Opening FIFO blocked instead of failing immediately")
+
+    previous_handler = signal.signal(signal.SIGALRM, _timeout_handler)
+    signal.alarm(2)
+    started = time.monotonic()
+    try:
+        with pytest.raises(PermissionError, match="regular file"):
+            Settings.from_env({"T3_DISPATCHER_ENV_FILE": str(fifo)})
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+    assert time.monotonic() - started < 1.0
+
+
+def test_env_file_trailing_space_only_spaced_file_loads(tmp_path: Path) -> None:
+    spaced = _write_env_file(
+        tmp_path / "sample ",
+        "\n".join(
+            [
+                f"T3_DISPATCHER_ALLOWED_ROOT={tmp_path}",
+                "T3_DISPATCHER_INSECURE_NO_AUTH=true",
+                "T3_DISPATCHER_PORT=4001",
+            ]
+        )
+        + "\n",
+    )
+
+    settings = Settings.from_env({"T3_DISPATCHER_ENV_FILE": str(spaced)})
+    assert settings.port == 4001
+
+
+def test_env_file_trailing_space_does_not_fallback_to_stripped_name(
+    tmp_path: Path,
+) -> None:
+    _write_env_file(
+        tmp_path / "sample",
+        "\n".join(
+            [
+                f"T3_DISPATCHER_ALLOWED_ROOT={tmp_path}",
+                "T3_DISPATCHER_INSECURE_NO_AUTH=true",
+                "T3_DISPATCHER_PORT=4002",
+            ]
+        )
+        + "\n",
+    )
+    missing_spaced = tmp_path / "sample "
+
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        Settings.from_env({"T3_DISPATCHER_ENV_FILE": str(missing_spaced)})
+
+
+def test_env_file_trailing_space_prefers_exact_path_over_stripped_sibling(
+    tmp_path: Path,
+) -> None:
+    spaced = _write_env_file(
+        tmp_path / "sample ",
+        "\n".join(
+            [
+                f"T3_DISPATCHER_ALLOWED_ROOT={tmp_path}",
+                "T3_DISPATCHER_INSECURE_NO_AUTH=true",
+                "T3_DISPATCHER_PORT=4001",
+            ]
+        )
+        + "\n",
+    )
+    _write_env_file(
+        tmp_path / "sample",
+        "\n".join(
+            [
+                f"T3_DISPATCHER_ALLOWED_ROOT={tmp_path}",
+                "T3_DISPATCHER_INSECURE_NO_AUTH=true",
+                "T3_DISPATCHER_PORT=4002",
+            ]
+        )
+        + "\n",
+    )
+
+    settings = Settings.from_env({"T3_DISPATCHER_ENV_FILE": str(spaced)})
+    assert settings.port == 4001
 
 
 @pytest.mark.parametrize("raw", ["", "   "])
