@@ -1,14 +1,40 @@
 from __future__ import annotations
 
+import errno
+import fcntl
 import hashlib
 import json
 import logging
 import os
+import re
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("t3_dispatcher.audit")
+
+# Possessive quantifiers prevent backtracking on adversarial/long error strings.
+_URL_CREDENTIALS_RE = re.compile(r"(://)[^\s/@]++@")
+_COOKIE_HEADER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie[ \t]*+[:=][ \t]*+)[^\r\n]++"
+)
+_AUTHORIZATION_RE = re.compile(
+    r"(?i)\b(authorization[ \t]*+:[ \t]*+)(?:[a-z][a-z0-9_-]*+[ \t]++)?[^\s,;\"']++"
+)
+_BEARER_RE = re.compile(r"(?i)\b(bearer[ \t]++)[^\s,;\"']++")
+_KNOWN_TOKEN_RES = (
+    re.compile(r"github_pat_[A-Za-z0-9_]++"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9_]++"),
+    re.compile(r"sk-(?:ant|proj|live|test|svcacct)-[^\s\"'`]++"),
+    re.compile(r"AIza[A-Za-z0-9_-]{16,}+"),
+    re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+)
+_KEY_VALUE_RE = re.compile(
+    r"(?i)\b(client_secret|api[_-]?key|token|secret|password)"
+    r"([ \t]*+[:=][ \t]*+)"
+    r"(?:\"[^\"\r\n]*+\"?|'[^'\r\n]*+'?|[^\s,;&]++)"
+)
 
 
 def message_digest(message: str | None) -> tuple[str | None, int | None]:
@@ -16,6 +42,18 @@ def message_digest(message: str | None) -> tuple[str | None, int | None]:
         return None, None
     raw = message.encode("utf-8")
     return hashlib.sha256(raw).hexdigest(), len(raw)
+
+
+def redact_reason(text: str) -> str:
+    """Redact credentials from a free-form audit reason using linear regexes."""
+    redacted = _COOKIE_HEADER_RE.sub(r"\1[REDACTED]", text)
+    redacted = _URL_CREDENTIALS_RE.sub(r"\1[REDACTED]@", redacted)
+    redacted = _AUTHORIZATION_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _BEARER_RE.sub(r"\1[REDACTED]", redacted)
+    for pattern in _KNOWN_TOKEN_RES:
+        redacted = pattern.sub("[REDACTED_TOKEN]", redacted)
+    redacted = _KEY_VALUE_RE.sub(r"\1\2[REDACTED]", redacted)
+    return redacted
 
 
 class AuditLogger:
@@ -27,6 +65,10 @@ class AuditLogger:
         self._ensure_dir()
 
     def _ensure_dir(self) -> None:
+        if self._state_dir.is_symlink():
+            raise PermissionError(
+                f"Audit state directory must not be a symlink: {self._state_dir}"
+            )
         self._state_dir.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self._state_dir, 0o700)
@@ -36,6 +78,49 @@ class AuditLogger:
     @property
     def path(self) -> Path:
         return self._audit_path
+
+    def _open_audit_file(self) -> int:
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | os.O_NOFOLLOW
+            | os.O_NONBLOCK
+            | os.O_CLOEXEC
+        )
+        try:
+            fd = os.open(self._audit_path, flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(
+                    f"Audit log must not be a symlink: {self._audit_path}"
+                ) from exc
+            if exc.errno == errno.EISDIR:
+                raise PermissionError(
+                    f"Audit log must be a regular file: {self._audit_path}"
+                ) from exc
+            raise
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(
+                    f"Audit log must be a regular file: {self._audit_path}"
+                )
+            if st.st_nlink != 1:
+                raise PermissionError(
+                    f"Audit log must not be a hard link: {self._audit_path}"
+                )
+            mode = stat.S_IMODE(st.st_mode)
+            if mode & 0o077 != 0:
+                raise PermissionError(
+                    f"Audit log {self._audit_path} must be mode 0600 or stricter "
+                    f"(found {oct(mode)})"
+                )
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
 
     def record(
         self,
@@ -70,21 +155,31 @@ class AuditLogger:
         if model is not None:
             entry["model"] = model
         if reason is not None:
-            entry["reason"] = reason
+            entry["reason"] = redact_reason(reason)
         if digest is not None:
             entry["message_sha256"] = digest
             entry["message_bytes"] = size
 
         line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+        payload = (line + "\n").encode("utf-8")
         self._ensure_dir()
-        fd = os.open(
-            self._audit_path,
-            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-            0o600,
-        )
+        fd = self._open_audit_file()
+        locked = False
         try:
-            os.write(fd, (line + "\n").encode("utf-8"))
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write to audit log")
+                view = view[written:]
         finally:
+            if locked:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
             os.close(fd)
         logger.info(line)
         return entry
