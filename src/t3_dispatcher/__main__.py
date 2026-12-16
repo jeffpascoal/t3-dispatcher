@@ -31,14 +31,20 @@ def _cmd_serve() -> int:
 
 
 def _cmd_mint_token(client_id: str) -> int:
-    clean_id = client_id.strip()
-    if not clean_id or ":" in clean_id or any(c.isspace() for c in clean_id):
-        print("client_id must be a single token without spaces or colons", file=sys.stderr)
+    if (
+        not client_id
+        or ":" in client_id
+        or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in client_id)
+    ):
+        print(
+            "client_id must be a single token without spaces, control characters or colons",
+            file=sys.stderr,
+        )
         return 2
     token = secrets.token_urlsafe(32)
     digest = hash_token(token)
     print(f"# Store ONLY the hash line below in your mode-0600 tokens file:")
-    print(f"{clean_id}:{digest}")
+    print(f"{client_id}:{digest}")
     print(f"# Deliver this raw bearer token privately to the client (shown once):")
     print(token)
     return 0

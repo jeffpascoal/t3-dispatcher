@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import errno
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -8,6 +10,45 @@ from typing import Mapping
 from dotenv import dotenv_values
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _load_env_file(raw_path: str) -> dict[str, str | None]:
+    env_path = Path(raw_path.strip()).expanduser()
+    try:
+        fd = os.open(
+            env_path,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+        )
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f"T3_DISPATCHER_ENV_FILE does not exist: {env_path}"
+        ) from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(
+                f"T3_DISPATCHER_ENV_FILE must not be a symlink: {env_path}"
+            ) from None
+        raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(
+                f"T3_DISPATCHER_ENV_FILE must be a regular file: {env_path}"
+            )
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o077 != 0:
+            raise PermissionError(
+                f"T3_DISPATCHER_ENV_FILE {env_path} must be mode 0600 or stricter "
+                f"(found {oct(mode)})"
+            )
+        handle = os.fdopen(fd, "r", encoding="utf-8")
+        fd = -1
+        with handle:
+            return dict(dotenv_values(stream=handle))
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _parse_bool(raw: str | None, default: bool = False) -> bool:
@@ -63,8 +104,8 @@ class Settings:
         merged: dict[str, str] = {}
         source = os.environ if env is None else env
         env_file = source.get("T3_DISPATCHER_ENV_FILE")
-        if env_file:
-            loaded = dotenv_values(Path(env_file).expanduser())
+        if env_file and env_file.strip():
+            loaded = _load_env_file(env_file)
             for key, value in loaded.items():
                 if value is not None:
                     merged[key] = value
