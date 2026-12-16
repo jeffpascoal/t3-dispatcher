@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +13,7 @@ from fastmcp import Client
 from t3_dispatcher.audit import AuditLogger
 from t3_dispatcher.config import Settings
 from t3_dispatcher.server import create_mcp_server
-from t3_dispatcher.t3_client import ProjectInfo
+from t3_dispatcher.t3_client import ProjectInfo, T3Client
 
 
 class FakeT3Client:
@@ -19,6 +22,7 @@ class FakeT3Client:
         self._threads = dict(threads)
         self.started: list[dict[str, Any]] = []
         self.sent: list[tuple[str, str]] = []
+        self.fetched: list[tuple[str, int]] = []
 
     def list_projects(self, *, include_archived: bool = False) -> list[ProjectInfo]:
         return [
@@ -70,7 +74,11 @@ class FakeT3Client:
         return {"threadId": thread_id, "projectId": project_id, "status": "running"}
 
     async def get_thread(self, thread_id: str, *, messages: int = 5) -> dict[str, Any]:
-        return self._threads[thread_id]
+        self.fetched.append((thread_id, messages))
+        entry = self._threads[thread_id]
+        if messages <= 0:
+            return {"thread": entry["thread"], "messages": []}
+        return entry
 
     async def send_message(self, thread_id: str, message: str) -> dict[str, Any]:
         self.sent.append((thread_id, message))
@@ -268,3 +276,236 @@ async def test_allowlist_fails_closed_on_provider(tmp_path: Path) -> None:
     assert start["provider"] == "claudeAgent_team"
     denied = [e for e in lines if e["tool"] == "t3_send_message" and e["decision"] == "deny"]
     assert {e.get("provider") for e in denied} == {"codex_personal", None}
+
+
+@pytest.mark.asyncio
+async def test_get_thread_preflights_scope_before_reading_messages(tmp_path: Path) -> None:
+    allowed_root = tmp_path / "allowed"
+    proj_a_dir = allowed_root / "proj-a"
+    proj_a_dir.mkdir(parents=True)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    fake_client = FakeT3Client(
+        projects=[
+            ProjectInfo("p-allowed", "Proj A", str(proj_a_dir)),
+            ProjectInfo("p-outside", "External", str(outside_dir)),
+        ],
+        threads={
+            "th-ok": {
+                "thread": {"threadId": "th-ok", "projectId": "p-allowed", "status": "idle"},
+                "messages": [{"role": "assistant", "text": "done"}],
+            },
+            "th-out": {
+                "thread": {"threadId": "th-out", "projectId": "p-outside", "status": "idle"},
+                "messages": [{"role": "assistant", "text": "TOP_SECRET_OUTSIDE_MESSAGE"}],
+            },
+            "th-no-proj": {
+                "thread": {"threadId": "th-no-proj", "status": "idle"},
+                "messages": [{"role": "assistant", "text": "ORPHAN_SECRET"}],
+            },
+        },
+    )
+
+    state_dir = tmp_path / "state"
+    settings = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+            "T3_DISPATCHER_STATE_DIR": str(state_dir),
+            "T3_DISPATCHER_INSECURE_NO_AUTH": "true",
+        }
+    )
+    audit = AuditLogger(state_dir)
+    mcp = create_mcp_server(settings, t3_client=fake_client, audit_logger=audit)
+
+    async with Client(mcp) as client:
+        with pytest.raises(Exception, match="outside"):
+            await client.call_tool("t3_get_thread", {"thread_id": "th-out", "messages": 25})
+        assert fake_client.fetched == [("th-out", 0)]
+
+        fake_client.fetched.clear()
+        with pytest.raises(Exception, match="does not belong to an allowed project"):
+            await client.call_tool("t3_get_thread", {"thread_id": "th-no-proj", "messages": 10})
+        assert fake_client.fetched == [("th-no-proj", 0)]
+
+        fake_client.fetched.clear()
+        meta_only = await client.call_tool(
+            "t3_get_thread", {"thread_id": "th-ok", "messages": 0}
+        )
+        assert meta_only.data["thread"]["threadId"] == "th-ok"
+        assert meta_only.data["messages"] == []
+        assert fake_client.fetched == [("th-ok", 0)]
+
+        fake_client.fetched.clear()
+        with_msgs = await client.call_tool(
+            "t3_get_thread", {"thread_id": "th-ok", "messages": 5}
+        )
+        assert with_msgs.data["messages"] == [{"role": "assistant", "text": "done"}]
+        assert fake_client.fetched == [("th-ok", 0), ("th-ok", 5)]
+
+    lines = [json.loads(line) for line in audit.path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [(e["tool"], e["thread_id"], e["decision"]) for e in lines] == [
+        ("t3_get_thread", "th-out", "deny"),
+        ("t3_get_thread", "th-no-proj", "deny"),
+        ("t3_get_thread", "th-ok", "allow"),
+        ("t3_get_thread", "th-ok", "allow"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_thread_fails_closed_if_project_changes_between_reads(tmp_path: Path) -> None:
+    allowed_root = tmp_path / "allowed"
+    proj_a_dir = allowed_root / "proj-a"
+    proj_a_dir.mkdir(parents=True)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    class DriftingProjectClient(FakeT3Client):
+        async def get_thread(self, thread_id: str, *, messages: int = 5) -> dict[str, Any]:
+            self.fetched.append((thread_id, messages))
+            if messages <= 0:
+                return {
+                    "thread": {"threadId": thread_id, "projectId": "p-allowed", "status": "idle"},
+                    "messages": [],
+                }
+            if thread_id == "th-drift-outside":
+                return {
+                    "thread": {"threadId": thread_id, "projectId": "p-outside", "status": "idle"},
+                    "messages": [{"role": "assistant", "text": "LEAKED_MESSAGE"}],
+                }
+            return {
+                "thread": {"threadId": thread_id, "status": "idle"},
+                "messages": [{"role": "assistant", "text": "MISSING_PROJECT"}],
+            }
+
+    drifting_client = DriftingProjectClient(
+        projects=[
+            ProjectInfo("p-allowed", "Proj A", str(proj_a_dir)),
+            ProjectInfo("p-outside", "External", str(outside_dir)),
+        ],
+        threads={},
+    )
+    state_dir = tmp_path / "state"
+    settings = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+            "T3_DISPATCHER_STATE_DIR": str(state_dir),
+            "T3_DISPATCHER_INSECURE_NO_AUTH": "true",
+        }
+    )
+    audit = AuditLogger(state_dir)
+    mcp = create_mcp_server(settings, t3_client=drifting_client, audit_logger=audit)
+
+    async with Client(mcp) as client:
+        with pytest.raises(Exception, match="changed"):
+            await client.call_tool(
+                "t3_get_thread", {"thread_id": "th-drift-outside", "messages": 5}
+            )
+        with pytest.raises(Exception, match="changed"):
+            await client.call_tool(
+                "t3_get_thread", {"thread_id": "th-drift-missing", "messages": 5}
+            )
+
+    assert drifting_client.fetched == [
+        ("th-drift-outside", 0),
+        ("th-drift-outside", 5),
+        ("th-drift-missing", 0),
+        ("th-drift-missing", 5),
+    ]
+    lines = [json.loads(line) for line in audit.path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [(e["tool"], e["thread_id"], e["decision"]) for e in lines] == [
+        ("t3_get_thread", "th-drift-outside", "deny"),
+        ("t3_get_thread", "th-drift-missing", "deny"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mcp_flag_injection_rejected_before_cli_exec_with_real_t3_client(
+    tmp_path: Path,
+) -> None:
+    allowed_root = tmp_path / "allowed"
+    proj_a_dir = allowed_root / "proj-a"
+    proj_a_dir.mkdir(parents=True)
+
+    t3_home = tmp_path / ".t3"
+    db_path = t3_home / "userdata" / "statev2.sqlite"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db_path)
+    con.execute(
+        """
+        CREATE TABLE projection_projects (
+            project_id TEXT PRIMARY KEY,
+            title TEXT,
+            workspace_root TEXT,
+            default_model_selection_json TEXT,
+            archived_at TEXT,
+            deleted_at TEXT,
+            created_at TEXT,
+            updated_at TEXT
+        )
+        """
+    )
+    con.execute(
+        "INSERT INTO projection_projects VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("p-allowed", "Proj A", str(proj_a_dir), None, None, None, "2026-01-01", "2026-01-02"),
+    )
+    con.commit()
+    con.close()
+
+    sentinel = tmp_path / "cli-executed"
+    fake_cli = tmp_path / "sentinel-t3"
+    fake_cli.write_text(
+        f"""#!{sys.executable}
+import json, pathlib, sys
+pathlib.Path({str(sentinel)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+sys.exit(99)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_cli, 0o755)
+
+    real_client = T3Client(t3_home=t3_home, t3_bin=fake_cli)
+    state_dir = tmp_path / "state"
+    settings = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+            "T3_DISPATCHER_STATE_DIR": str(state_dir),
+            "T3_DISPATCHER_T3_HOME": str(t3_home),
+            "T3_DISPATCHER_T3_BIN": str(fake_cli),
+            "T3_DISPATCHER_INSECURE_NO_AUTH": "true",
+        }
+    )
+    audit = AuditLogger(state_dir)
+    mcp = create_mcp_server(settings, t3_client=real_client, audit_logger=audit)
+
+    async with Client(mcp) as client:
+        with pytest.raises(Exception, match="Invalid `thread_id`"):
+            await client.call_tool("t3_get_thread", {"thread_id": "--help"})
+
+        with pytest.raises(Exception, match="Invalid `thread_id`"):
+            await client.call_tool(
+                "t3_send_message", {"thread_id": "--help", "message": "hi"}
+            )
+
+        with pytest.raises(Exception, match="Invalid `title`"):
+            await client.call_tool(
+                "t3_start_thread",
+                {"project_id": "p-allowed", "message": "hi", "title": "--evil"},
+            )
+
+        with pytest.raises(Exception, match="Invalid `title`"):
+            await client.call_tool(
+                "t3_create_project",
+                {"path": "should-not-exist", "title": "--evil"},
+            )
+
+    assert not sentinel.exists()
+    assert not (allowed_root / "should-not-exist").exists()
+
+    lines = [json.loads(line) for line in audit.path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [(e["tool"], e["decision"]) for e in lines] == [
+        ("t3_get_thread", "error"),
+        ("t3_send_message", "error"),
+        ("t3_start_thread", "error"),
+        ("t3_create_project", "error"),
+    ]
