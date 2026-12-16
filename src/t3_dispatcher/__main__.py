@@ -31,14 +31,22 @@ def _cmd_serve() -> int:
 
 
 def _cmd_mint_token(client_id: str) -> int:
-    clean_id = client_id.strip()
-    if not clean_id or ":" in clean_id or any(c.isspace() for c in clean_id):
-        print("client_id must be a single token without spaces or colons", file=sys.stderr)
+    if (
+        not client_id
+        or client_id.startswith("#")
+        or ":" in client_id
+        or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in client_id)
+    ):
+        print(
+            "client_id must be a single token without spaces, control characters, "
+            "colons, or a leading '#'",
+            file=sys.stderr,
+        )
         return 2
     token = secrets.token_urlsafe(32)
     digest = hash_token(token)
     print(f"# Store ONLY the hash line below in your mode-0600 tokens file:")
-    print(f"{clean_id}:{digest}")
+    print(f"{client_id}:{digest}")
     print(f"# Deliver this raw bearer token privately to the client (shown once):")
     print(token)
     return 0
@@ -53,7 +61,16 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("serve", help="Run the HTTP MCP server (default).")
     mint = sub.add_parser(
         "mint-token",
-        help="Generate a random static bearer token and its SHA-256 entry.",
+        help=(
+            "Generate a random static bearer token (printed to stdout; redirect "
+            "or write to a mode-0600 file) and its SHA-256 entry."
+        ),
+        description=(
+            "Generate a random static bearer token and its SHA-256 entry. "
+            "WARNING: the raw bearer token is printed to stdout once; redirect "
+            "or write it directly to a mode-0600 file and avoid leaving it in "
+            "terminal scrollback or shell history."
+        ),
     )
     mint.add_argument("client_id", help="Logical client identifier (e.g. automation-bot).")
 
