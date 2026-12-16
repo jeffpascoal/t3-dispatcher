@@ -26,7 +26,8 @@ Any MCP-compatible AI assistant, orchestrator, or automation agent can connect o
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e .
+.venv/bin/pip install --require-hashes -r requirements-build.lock -r requirements.lock
+.venv/bin/pip install --no-build-isolation --no-deps -e .
 ```
 
 ### 2. Configure
@@ -74,6 +75,7 @@ Point `T3_DISPATCHER_BEARER_TOKENS_FILE` at that file. Updates to the file are p
 ## Running Tests
 
 ```bash
-.venv/bin/pip install -e ".[dev]"
+.venv/bin/pip install --require-hashes -r requirements-build.lock -r requirements-dev.lock
+.venv/bin/pip install --no-build-isolation --no-deps -e .
 .venv/bin/pytest
 ```
