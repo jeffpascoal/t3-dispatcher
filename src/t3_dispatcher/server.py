@@ -10,7 +10,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from .audit import AuditLogger
+from .audit import AuditLogger, AuditPostExecutionError
 from .auth import RegistrationGateMiddleware, build_auth_provider
 from .config import Settings
 from .policy import PolicyError, ScopePolicy
@@ -73,6 +73,39 @@ def create_mcp_server(
         policy.assert_project_allowed(project.workspace_root, title=project.title)
         return project.to_dict()
 
+    def _record_post_mutation_audit(
+        *,
+        tool: str,
+        actor: str,
+        auth_method: str,
+        duration_ms: int,
+        project_id: str | None = None,
+        thread_id: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        message: str | None = None,
+    ) -> None:
+        try:
+            audit.record(
+                tool=tool,
+                actor=actor,
+                auth_method=auth_method,
+                project_id=project_id,
+                thread_id=thread_id,
+                provider=provider,
+                model=model,
+                decision="allow",
+                message=message,
+                duration_ms=duration_ms,
+            )
+        except Exception as audit_exc:
+            raise AuditPostExecutionError(
+                tool=tool,
+                audit_error=audit_exc,
+                project_id=project_id,
+                thread_id=thread_id,
+            ) from audit_exc
+
     @mcp.tool()
     def t3_list_projects(include_archived: bool = False) -> dict[str, Any]:
         """List all T3 Code projects inside the allowed workspace root."""
@@ -121,6 +154,7 @@ def create_mcp_server(
         """
         t0 = time.monotonic()
         actor, auth_method = _current_actor()
+        audit.ensure_ready()
         try:
             resolved = policy.resolve_new_project_path(path, title=title or "")
             project = await client.create_project(
@@ -128,15 +162,6 @@ def create_mcp_server(
                 title=title,
                 create_directory=create_directory,
             )
-            audit.record(
-                tool="t3_create_project",
-                actor=actor,
-                auth_method=auth_method,
-                project_id=project.get("projectId"),
-                decision="allow",
-                duration_ms=int((time.monotonic() - t0) * 1000),
-            )
-            return project
         except PolicyError as exc:
             audit.record(
                 tool="t3_create_project",
@@ -157,6 +182,15 @@ def create_mcp_server(
                 duration_ms=int((time.monotonic() - t0) * 1000),
             )
             raise
+
+        _record_post_mutation_audit(
+            tool="t3_create_project",
+            actor=actor,
+            auth_method=auth_method,
+            project_id=project.get("projectId") if isinstance(project, dict) else None,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+        )
+        return project
 
     @mcp.tool()
     async def t3_list_threads(
@@ -217,6 +251,7 @@ def create_mcp_server(
         """Start a new T3 Code thread in an allowed project and return its metadata."""
         t0 = time.monotonic()
         actor, auth_method = _current_actor()
+        audit.ensure_ready()
         try:
             _require_allowed_project(project_id)
             provider, model = policy.resolve_provider(provider, model, options)
@@ -233,25 +268,6 @@ def create_mcp_server(
                 worktree=worktree,
                 branch=branch,
             )
-            thread_id = (
-                result.get("threadId")
-                or (result.get("thread") or {}).get("threadId")
-                if isinstance(result, dict)
-                else None
-            )
-            audit.record(
-                tool="t3_start_thread",
-                actor=actor,
-                auth_method=auth_method,
-                project_id=project_id,
-                thread_id=thread_id,
-                provider=provider,
-                model=model,
-                decision="allow",
-                message=message,
-                duration_ms=int((time.monotonic() - t0) * 1000),
-            )
-            return result
         except PolicyError as exc:
             audit.record(
                 tool="t3_start_thread",
@@ -280,6 +296,25 @@ def create_mcp_server(
                 duration_ms=int((time.monotonic() - t0) * 1000),
             )
             raise
+
+        thread_id = (
+            result.get("threadId")
+            or (result.get("thread") or {}).get("threadId")
+            if isinstance(result, dict)
+            else None
+        )
+        _record_post_mutation_audit(
+            tool="t3_start_thread",
+            actor=actor,
+            auth_method=auth_method,
+            project_id=project_id,
+            thread_id=thread_id,
+            provider=provider,
+            model=model,
+            message=message,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+        )
+        return result
 
     @mcp.tool()
     async def t3_get_thread(
@@ -357,6 +392,7 @@ def create_mcp_server(
         actor, auth_method = _current_actor()
         project_id: str | None = None
         thread_provider: str | None = None
+        audit.ensure_ready()
         try:
             policy.validate_message(message)
             existing = await client.get_thread(thread_id, messages=0)
@@ -370,18 +406,6 @@ def create_mcp_server(
             policy.validate_thread_provider(thread_provider)
 
             result = await client.send_message(thread_id, message)
-            audit.record(
-                tool="t3_send_message",
-                actor=actor,
-                auth_method=auth_method,
-                project_id=project_id,
-                thread_id=thread_id,
-                provider=thread_provider,
-                decision="allow",
-                message=message,
-                duration_ms=int((time.monotonic() - t0) * 1000),
-            )
-            return result
         except PolicyError as exc:
             audit.record(
                 tool="t3_send_message",
@@ -410,6 +434,18 @@ def create_mcp_server(
                 duration_ms=int((time.monotonic() - t0) * 1000),
             )
             raise
+
+        _record_post_mutation_audit(
+            tool="t3_send_message",
+            actor=actor,
+            auth_method=auth_method,
+            project_id=project_id,
+            thread_id=thread_id,
+            provider=thread_provider,
+            message=message,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+        )
+        return result
 
     return mcp
 
