@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -10,9 +11,20 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from .audit import AuditLogger, AuditPostExecutionError
+from .audit import AuditLogger, AuditPostExecutionError, redact_reason
 from .auth import RegistrationGateMiddleware, build_auth_provider
 from .config import Settings
+from .idempotency import (
+    IdempotencyPostExecutionError,
+    IdempotencyPreEffectError,
+    IdempotencyStore,
+    IdempotencyUncertainExecutionError,
+    _redact_message_text,
+    build_idempotency_scope,
+    compute_start_thread_fingerprint,
+    sanitize_start_thread_response,
+    validate_idempotency_key,
+)
 from .policy import PolicyError, ScopePolicy
 from .t3_client import T3Client
 
@@ -25,16 +37,31 @@ SERVER_INSTRUCTIONS = (
 )
 
 
-def _current_actor() -> tuple[str, str]:
+def _current_identity() -> tuple[str, str, str | None]:
     token = get_access_token()
     if token is None:
-        return ("local-unauthenticated", "none")
+        return ("local-unauthenticated", "none", None)
     claims = token.claims or {}
+    client_id = str(token.client_id) if token.client_id is not None else ""
     login = claims.get("login")
     if login:
-        return (str(login), "github_oauth")
+        return (str(login), "github_oauth", client_id)
     method = str(claims.get("auth_method") or "bearer")
-    return (str(token.subject or token.client_id or "unknown"), method)
+    return (str(token.subject or token.client_id or "unknown"), method, client_id)
+
+
+def _current_actor() -> tuple[str, str]:
+    actor, auth_method, _ = _current_identity()
+    return (actor, auth_method)
+
+
+def _extract_thread_id(payload: Any) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    thread_id = payload.get("threadId")
+    if not thread_id and isinstance(payload.get("thread"), dict):
+        thread_id = payload["thread"].get("threadId")
+    return str(thread_id) if thread_id else None
 
 
 def create_mcp_server(
@@ -42,6 +69,7 @@ def create_mcp_server(
     *,
     t3_client: T3Client | None = None,
     audit_logger: AuditLogger | None = None,
+    idempotency_store: IdempotencyStore | None = None,
 ) -> FastMCP:
     policy = ScopePolicy(
         allowed_root=settings.allowed_root,
@@ -58,6 +86,11 @@ def create_mcp_server(
         timeout_seconds=settings.cli_timeout_seconds,
     )
     audit = audit_logger or AuditLogger(settings.state_dir)
+    store = (
+        idempotency_store
+        if idempotency_store is not None
+        else IdempotencyStore(settings.state_dir)
+    )
     auth = build_auth_provider(settings)
 
     mcp = FastMCP(
@@ -104,7 +137,7 @@ def create_mcp_server(
                 audit_error=audit_exc,
                 project_id=project_id,
                 thread_id=thread_id,
-            ) from audit_exc
+            ) from None
 
     @mcp.tool()
     def t3_list_projects(include_archived: bool = False) -> dict[str, Any]:
@@ -247,27 +280,177 @@ def create_mcp_server(
         options: list[str] | None = None,
         worktree: str | None = None,
         branch: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Start a new T3 Code thread in an allowed project and return its metadata."""
         t0 = time.monotonic()
-        actor, auth_method = _current_actor()
+        actor, auth_method, client_id = _current_identity()
         audit.ensure_ready()
+        replayed = False
         try:
             _require_allowed_project(project_id)
             provider, model = policy.resolve_provider(provider, model, options)
             policy.validate_message(message)
 
-            result = await client.start_thread(
-                project_id,
-                message,
-                title=title,
-                generate_title=generate_title,
-                provider=provider,
-                model=model,
-                options=options,
-                worktree=worktree,
-                branch=branch,
-            )
+            if idempotency_key is None:
+                result = await client.start_thread(
+                    project_id,
+                    message,
+                    title=title,
+                    generate_title=generate_title,
+                    provider=provider,
+                    model=model,
+                    options=options,
+                    worktree=worktree,
+                    branch=branch,
+                )
+            else:
+                validated_key = validate_idempotency_key(idempotency_key)
+                scope_key = build_idempotency_scope(client_id=client_id, actor=actor)
+                fingerprint = compute_start_thread_fingerprint(
+                    project_id=project_id,
+                    message=message,
+                    title=title,
+                    generate_title=generate_title,
+                    provider=provider,
+                    model=model,
+                    options=options,
+                    worktree=worktree,
+                    branch=branch,
+                )
+                async with store.key_lock(scope_key, validated_key):
+                    reservation = store.reserve(
+                        scope_key,
+                        validated_key,
+                        project_id,
+                        fingerprint,
+                    )
+                    if reservation.status == "replayed":
+                        assert reservation.response is not None
+                        result = reservation.response
+                        replayed = True
+                    else:
+                        assert reservation.reservation_id is not None
+                        try:
+                            raw_result = await client.start_thread(
+                                project_id,
+                                message,
+                                title=title,
+                                generate_title=generate_title,
+                                provider=provider,
+                                model=model,
+                                options=options,
+                                worktree=worktree,
+                                branch=branch,
+                            )
+                        except asyncio.CancelledError as start_exc:
+                            current_task = asyncio.current_task()
+                            if current_task is not None and current_task.cancelling() > 0:
+                                raise
+                            raise IdempotencyUncertainExecutionError(
+                                tool="t3_start_thread",
+                                idempotency_key=validated_key,
+                                execution_error=start_exc,
+                                project_id=project_id,
+                                message=message,
+                            ) from None
+                        except Exception as start_exc:
+                            if getattr(start_exc, "before_effect", False) is True:
+                                try:
+                                    store.abort(
+                                        scope_key,
+                                        validated_key,
+                                        project_id,
+                                        fingerprint,
+                                        reservation_id=reservation.reservation_id,
+                                    )
+                                except Exception as abort_exc:
+                                    safe_abort = _redact_message_text(
+                                        redact_reason(str(abort_exc)),
+                                        message,
+                                        allow_short_substrings=True,
+                                    )
+                                    if getattr(abort_exc, "rollback_failed", False) is True:
+                                        raise RuntimeError(
+                                            "t3_start_thread failed before effect, releasing "
+                                            "the in_flight idempotency reservation failed, and "
+                                            "rollback also failed; on-disk reservation state is "
+                                            "uncertain and requires reconciliation: "
+                                            f"{safe_abort}"
+                                        ) from None
+                                    raise RuntimeError(
+                                        "t3_start_thread failed before effect and releasing "
+                                        "the in_flight idempotency reservation failed; "
+                                        "reservation remains in_flight fail-closed and "
+                                        f"requires reconciliation: {safe_abort}"
+                                    ) from None
+                                safe_start = _redact_message_text(
+                                    redact_reason(str(start_exc)),
+                                    message,
+                                    allow_short_substrings=True,
+                                )
+                                if isinstance(start_exc, PolicyError):
+                                    raise PolicyError(safe_start) from None
+                                raise IdempotencyPreEffectError(safe_start) from None
+                            raise IdempotencyUncertainExecutionError(
+                                tool="t3_start_thread",
+                                idempotency_key=validated_key,
+                                execution_error=start_exc,
+                                project_id=project_id,
+                                message=message,
+                            ) from None
+                        if not isinstance(raw_result, dict):
+                            raise RuntimeError(
+                                "t3_start_thread backend returned a non-dict result; "
+                                "reservation remains in_flight fail-closed and requires reconciliation"
+                            ) from None
+                        sanitized_result = sanitize_start_thread_response(
+                            raw_result,
+                            message=message,
+                        )
+                        created_thread_id = _extract_thread_id(
+                            sanitized_result
+                        ) or _extract_thread_id(raw_result)
+                        try:
+                            result = store.complete(
+                                scope_key,
+                                validated_key,
+                                project_id,
+                                fingerprint,
+                                sanitized_result,
+                                reservation_id=reservation.reservation_id,
+                            )
+                        except Exception as persist_exc:
+                            raise IdempotencyPostExecutionError(
+                                tool="t3_start_thread",
+                                idempotency_key=validated_key,
+                                persistence_error=persist_exc,
+                                project_id=project_id,
+                                thread_id=created_thread_id,
+                                message=message,
+                            ) from None
+        except IdempotencyPostExecutionError as exc:
+            try:
+                audit.record(
+                    tool="t3_start_thread",
+                    actor=actor,
+                    auth_method=auth_method,
+                    project_id=project_id,
+                    thread_id=exc.thread_id,
+                    provider=provider,
+                    model=model,
+                    decision="error",
+                    reason=_redact_message_text(
+                        str(exc),
+                        message,
+                        allow_short_substrings=True,
+                    ),
+                    message=message,
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                )
+            except Exception:
+                pass
+            raise
         except PolicyError as exc:
             audit.record(
                 tool="t3_start_thread",
@@ -277,12 +460,17 @@ def create_mcp_server(
                 provider=provider,
                 model=model,
                 decision="deny",
-                reason=str(exc),
+                reason=_redact_message_text(str(exc), message),
                 message=message,
                 duration_ms=int((time.monotonic() - t0) * 1000),
             )
             raise
         except Exception as exc:
+            safe_reason = _redact_message_text(
+                redact_reason(str(exc)),
+                message,
+                allow_short_substrings=True,
+            )
             audit.record(
                 tool="t3_start_thread",
                 actor=actor,
@@ -291,18 +479,34 @@ def create_mcp_server(
                 provider=provider,
                 model=model,
                 decision="error",
-                reason=str(exc),
+                reason=safe_reason,
                 message=message,
                 duration_ms=int((time.monotonic() - t0) * 1000),
             )
+            has_unmasked_chain = exc.__cause__ is not None or (
+                exc.__context__ is not None and not exc.__suppress_context__
+            )
+            if safe_reason != str(exc) or has_unmasked_chain:
+                raise RuntimeError(safe_reason) from None
             raise
 
-        thread_id = (
-            result.get("threadId")
-            or (result.get("thread") or {}).get("threadId")
-            if isinstance(result, dict)
-            else None
-        )
+        thread_id = _extract_thread_id(result)
+        if replayed:
+            audit.record(
+                tool="t3_start_thread",
+                actor=actor,
+                auth_method=auth_method,
+                project_id=project_id,
+                thread_id=thread_id,
+                provider=provider,
+                model=model,
+                decision="allow",
+                reason="idempotent_replay",
+                message=message,
+                duration_ms=int((time.monotonic() - t0) * 1000),
+            )
+            return result
+
         _record_post_mutation_audit(
             tool="t3_start_thread",
             actor=actor,
@@ -455,11 +659,13 @@ def create_http_app(
     *,
     t3_client: T3Client | None = None,
     audit_logger: AuditLogger | None = None,
+    idempotency_store: IdempotencyStore | None = None,
 ):
     mcp = create_mcp_server(
         settings,
         t3_client=t3_client,
         audit_logger=audit_logger,
+        idempotency_store=idempotency_store,
     )
     middleware = [
         Middleware(

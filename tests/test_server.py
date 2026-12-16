@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -9,10 +10,12 @@ from typing import Any
 
 import pytest
 from fastmcp import Client
+from fastmcp.server.auth import AccessToken
 
 from t3_dispatcher.audit import AuditLogger
 from t3_dispatcher.config import Settings
-from t3_dispatcher.server import create_mcp_server
+from t3_dispatcher.idempotency import IdempotencyStore
+from t3_dispatcher.server import create_http_app, create_mcp_server
 from t3_dispatcher.t3_client import ProjectInfo, T3Client
 
 
@@ -708,3 +711,1290 @@ async def test_concurrent_mode_change_between_preflight_and_record_reports_post_
     assert "audit_failed=True" in msg
     assert "thread_id=thread-1" in msg
     assert len(fake_client.started) == 1
+
+
+def _build_idempotency_test_env(
+    tmp_path: Path,
+) -> tuple[Settings, FakeT3Client, AuditLogger, IdempotencyStore]:
+    allowed_root = tmp_path / "allowed"
+    proj_a = allowed_root / "proj-a"
+    proj_b = allowed_root / "proj-b"
+    proj_a.mkdir(parents=True)
+    proj_b.mkdir(parents=True)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    fake_client = FakeT3Client(
+        projects=[
+            ProjectInfo("p-allowed-a", "Proj A", str(proj_a)),
+            ProjectInfo("p-allowed-b", "Proj B", str(proj_b)),
+            ProjectInfo("p-outside", "External", str(outside_dir)),
+        ],
+        threads={},
+    )
+    state_dir = tmp_path / "state"
+    settings = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+            "T3_DISPATCHER_STATE_DIR": str(state_dir),
+            "T3_DISPATCHER_INSECURE_NO_AUTH": "true",
+        }
+    )
+    audit = AuditLogger(state_dir)
+    store = IdempotencyStore(state_dir)
+    return settings, fake_client, audit, store
+
+
+@pytest.mark.asyncio
+async def test_start_thread_idempotency_replay_conflict_invalid_and_scope_order(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+    mcp = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+    # Also verify create_http_app accepts idempotency_store keyword-only argument.
+    assert (
+        create_http_app(
+            settings,
+            t3_client=fake_client,
+            audit_logger=audit,
+            idempotency_store=store,
+        )
+        is not None
+    )
+
+    secret_body = "CONFIDENTIAL_IDEMPOTENCY_PROMPT_DO_NOT_LOG"
+    async with Client(mcp) as client:
+        first = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": secret_body,
+                "title": "Run task",
+                "idempotency_key": "req-2026:1",
+            },
+        )
+        assert first.data["threadId"] == "thread-1"
+        assert len(fake_client.started) == 1
+
+        # Exact replay returns the cached thread without invoking start_thread again.
+        replay = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": secret_body,
+                "title": "Run task",
+                "idempotency_key": "req-2026:1",
+            },
+        )
+        assert replay.data == first.data
+        assert len(fake_client.started) == 1
+
+        # Conflict on different message.
+        with pytest.raises(Exception, match="Idempotency conflict|different request payload"):
+            await client.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": "changed message body",
+                    "title": "Run task",
+                    "idempotency_key": "req-2026:1",
+                },
+            )
+        assert len(fake_client.started) == 1
+
+        # Conflict on different allowed project_id.
+        with pytest.raises(Exception, match="Idempotency conflict|different request payload"):
+            await client.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-b",
+                    "message": secret_body,
+                    "title": "Run task",
+                    "idempotency_key": "req-2026:1",
+                },
+            )
+        assert len(fake_client.started) == 1
+
+        # Invalid idempotency keys are denied before invoking start_thread.
+        for bad_key in (" bad", "../x"):
+            with pytest.raises(Exception, match="idempotency_key"):
+                await client.call_tool(
+                    "t3_start_thread",
+                    {
+                        "project_id": "p-allowed-a",
+                        "message": "hello",
+                        "idempotency_key": bad_key,
+                    },
+                )
+        assert len(fake_client.started) == 1
+
+        # Disallowed project with an already-used idempotency key fails on scope first,
+        # without revealing conflict or cached state.
+        with pytest.raises(Exception, match="outside"):
+            await client.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-outside",
+                    "message": secret_body,
+                    "title": "Run task",
+                    "idempotency_key": "req-2026:1",
+                },
+            )
+        assert len(fake_client.started) == 1
+
+    audit_text = audit.path.read_text(encoding="utf-8")
+    store_text = store.path.read_text(encoding="utf-8")
+    assert secret_body not in audit_text
+    assert secret_body not in store_text
+
+    entries = [json.loads(line) for line in audit_text.splitlines() if line.strip()]
+    assert len(entries) == 7
+    assert entries[0]["decision"] == "allow"
+    assert entries[0]["thread_id"] == "thread-1"
+    assert entries[0].get("reason") is None
+
+    assert entries[1]["decision"] == "allow"
+    assert entries[1]["thread_id"] == "thread-1"
+    assert entries[1]["reason"] == "idempotent_replay"
+
+    # Conflicts (entries 2, 3), invalid keys (entries 4, 5), and out-of-scope project (entry 6).
+    for idx in (2, 3, 4, 5, 6):
+        assert entries[idx]["decision"] == "deny"
+    assert "outside" in entries[6]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_start_thread_idempotency_transient_failure_does_not_persist(
+    tmp_path: Path,
+) -> None:
+    """Provably pre-effect failure (before_effect=True) releases reservation so retry succeeds."""
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+
+    class PreEffectFailure(RuntimeError):
+        before_effect = True
+
+    attempts = 0
+    original_start_thread = fake_client.start_thread
+
+    async def flaky_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise PreEffectFailure("pre-effect validation failure")
+        return await original_start_thread(project_id, message, **kwargs)
+
+    fake_client.start_thread = flaky_start_thread  # type: ignore[method-assign]
+
+    mcp = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+    async with Client(mcp) as client:
+        with pytest.raises(Exception, match="pre-effect validation failure"):
+            await client.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": "retryable task",
+                    "idempotency_key": "retry-key-1",
+                },
+            )
+        assert len(fake_client.started) == 0
+        # Reservation was persisted as in_flight before dispatch and explicitly released via aborted.
+        pre_retry_records = [
+            json.loads(line)
+            for line in store.path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert [r["status"] for r in pre_retry_records] == ["in_flight", "aborted"]
+
+        succeeded = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": "retryable task",
+                "idempotency_key": "retry-key-1",
+            },
+        )
+        assert succeeded.data["threadId"] == "thread-1"
+        assert len(fake_client.started) == 1
+
+    final_records = [
+        json.loads(line)
+        for line in store.path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [r["status"] for r in final_records] == [
+        "in_flight",
+        "aborted",
+        "in_flight",
+        "completed",
+    ]
+
+    entries = [
+        json.loads(line)
+        for line in audit.path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [e["decision"] for e in entries] == ["error", "allow"]
+
+
+@pytest.mark.asyncio
+async def test_f1_abort_write_failure_keeps_in_flight_reservation_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+
+    class PreEffectFailure(RuntimeError):
+        before_effect = True
+
+    async def failing_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        raise PreEffectFailure("pre-effect backend rejection")
+
+    fake_client.start_thread = failing_start_thread  # type: ignore[method-assign]
+
+    real_write = os.write
+    fail_abort_write = True
+
+    def fail_on_abort(fd: int, data: Any) -> int:
+        raw = bytes(data)
+        if fail_abort_write and b'"aborted"' in raw:
+            raise OSError("abort fsync I/O failure")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", fail_on_abort)
+
+    mcp = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+    payload = {
+        "project_id": "p-allowed-a",
+        "message": "abort fail task",
+        "idempotency_key": "abort-fail-1",
+    }
+
+    async with Client(mcp) as client:
+        with pytest.raises(Exception, match="in_flight|reconcil"):
+            await client.call_tool("t3_start_thread", payload)
+
+        # in_flight record remains intact on disk; subsequent retry fails closed.
+        fail_abort_write = False
+        records = [
+            json.loads(line)
+            for line in store.path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert [r["status"] for r in records] == ["in_flight"]
+
+        with pytest.raises(Exception, match="in[ _-]?flight|reconcil"):
+            await client.call_tool("t3_start_thread", payload)
+        assert len(fake_client.started) == 0
+
+
+@pytest.mark.asyncio
+async def test_start_thread_idempotency_serializes_concurrent_calls(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+    original_start_thread = fake_client.start_thread
+
+    async def slow_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        await asyncio.sleep(0.05)
+        return await original_start_thread(project_id, message, **kwargs)
+
+    fake_client.start_thread = slow_start_thread  # type: ignore[method-assign]
+
+    mcp = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+    async with Client(mcp) as client:
+        payload = {
+            "project_id": "p-allowed-a",
+            "message": "concurrent task",
+            "idempotency_key": "concurrent-key-1",
+        }
+        res_1, res_2 = await asyncio.gather(
+            client.call_tool("t3_start_thread", payload),
+            client.call_tool("t3_start_thread", payload),
+        )
+        assert res_1.data["threadId"] == "thread-1"
+        assert res_2.data["threadId"] == "thread-1"
+        assert len(fake_client.started) == 1
+
+    assert store._key_locks == {}
+    entries = [
+        json.loads(line)
+        for line in audit.path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(entries) == 2
+    assert {e.get("reason") for e in entries} == {None, "idempotent_replay"}
+
+
+@pytest.mark.asyncio
+async def test_start_thread_without_idempotency_key_keeps_legacy_behavior(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+    mcp = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+    async with Client(mcp) as client:
+        first = await client.call_tool(
+            "t3_start_thread",
+            {"project_id": "p-allowed-a", "message": "same prompt"},
+        )
+        second = await client.call_tool(
+            "t3_start_thread",
+            {"project_id": "p-allowed-a", "message": "same prompt"},
+        )
+        assert first.data["threadId"] == "thread-1"
+        assert second.data["threadId"] == "thread-2"
+        assert len(fake_client.started) == 2
+
+    assert not store.path.exists()
+
+
+@pytest.mark.asyncio
+async def test_start_thread_never_persists_echoed_message_in_store_or_audit(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+
+    marker_ok = "SYNTHETIC_ECHOED_RESPONSE_MARKER_9911"
+    marker_err = "SYNTHETIC_ECHOED_ERROR_MARKER_8822"
+    short_ok = "X9K"
+    short_err = "Q7Z"
+
+    async def echoing_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        if message in (marker_err, short_err):
+            raise RuntimeError(f"backend failed with prompt: {message}")
+        return {
+            "threadId": "th-echo",
+            "projectId": project_id,
+            "status": "running",
+            "title": f"Task: {message}",
+            "echoMessage": message,
+            "messages": [{"role": "user", "text": message}],
+        }
+
+    fake_client.start_thread = echoing_start_thread  # type: ignore[method-assign]
+    mcp = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+
+    async with Client(mcp) as client:
+        for key, body in (("echo-ok-1", marker_ok), ("echo-ok-short", short_ok)):
+            ok_res = await client.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": body,
+                    "idempotency_key": key,
+                },
+            )
+            assert ok_res.data["threadId"] == "th-echo"
+            assert "echoMessage" not in ok_res.data
+            assert "messages" not in ok_res.data
+            assert body not in json.dumps(ok_res.data)
+
+        for key, body in (("echo-err-1", marker_err), ("echo-err-short", short_err)):
+            with pytest.raises(Exception, match="backend failed"):
+                await client.call_tool(
+                    "t3_start_thread",
+                    {
+                        "project_id": "p-allowed-a",
+                        "message": body,
+                        "idempotency_key": key,
+                    },
+                )
+
+    store_text = store.path.read_text(encoding="utf-8")
+    audit_text = audit.path.read_text(encoding="utf-8")
+    for marker in (marker_ok, marker_err, short_ok, short_err):
+        assert marker not in store_text
+        assert marker not in audit_text
+    assert "[REDACTED]" in store_text
+    assert "[REDACTED]" in audit_text
+
+
+@pytest.mark.asyncio
+async def test_f1_cross_instance_concurrent_same_payload_creates_single_thread(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store_1 = _build_idempotency_test_env(tmp_path)
+    store_2 = IdempotencyStore(settings.state_dir)
+    audit_2 = AuditLogger(settings.state_dir)
+
+    entered_backend = asyncio.Event()
+    release_backend = asyncio.Event()
+    backend_invocations = 0
+    original_start_thread = fake_client.start_thread
+
+    async def gated_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        nonlocal backend_invocations
+        backend_invocations += 1
+        if backend_invocations == 1:
+            entered_backend.set()
+            await release_backend.wait()
+        return await original_start_thread(project_id, message, **kwargs)
+
+    fake_client.start_thread = gated_start_thread  # type: ignore[method-assign]
+
+    mcp_1 = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store_1
+    )
+    mcp_2 = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit_2, idempotency_store=store_2
+    )
+
+    payload = {
+        "project_id": "p-allowed-a",
+        "message": "cross-instance same payload",
+        "idempotency_key": "cross-same-1",
+    }
+
+    async with Client(mcp_1) as client_1, Client(mcp_2) as client_2:
+        task_1 = asyncio.create_task(client_1.call_tool("t3_start_thread", payload))
+        await asyncio.wait_for(entered_backend.wait(), timeout=2.0)
+
+        # Second independent instance racing while first is in-flight must fail closed
+        # without ever invoking start_thread.
+        with pytest.raises(Exception, match="in[ _-]?flight|reconcil"):
+            await client_2.call_tool("t3_start_thread", payload)
+        assert len(fake_client.started) == 0
+
+        release_backend.set()
+        res_1 = await task_1
+        assert res_1.data["threadId"] == "thread-1"
+        assert len(fake_client.started) == 1
+
+        # Once completed, the second instance replays the persisted result with zero backend calls.
+        replay_2 = await client_2.call_tool("t3_start_thread", payload)
+        assert replay_2.data["threadId"] == "thread-1"
+        assert len(fake_client.started) == 1
+
+
+@pytest.mark.asyncio
+async def test_f1_cross_instance_concurrent_different_payload_conflicts_before_backend(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store_1 = _build_idempotency_test_env(tmp_path)
+    store_2 = IdempotencyStore(settings.state_dir)
+    audit_2 = AuditLogger(settings.state_dir)
+
+    entered_backend = asyncio.Event()
+    release_backend = asyncio.Event()
+    backend_invocations = 0
+    original_start_thread = fake_client.start_thread
+
+    async def gated_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        nonlocal backend_invocations
+        backend_invocations += 1
+        if backend_invocations == 1:
+            entered_backend.set()
+            await release_backend.wait()
+        return await original_start_thread(project_id, message, **kwargs)
+
+    fake_client.start_thread = gated_start_thread  # type: ignore[method-assign]
+
+    mcp_1 = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store_1
+    )
+    mcp_2 = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit_2, idempotency_store=store_2
+    )
+
+    async with Client(mcp_1) as client_1, Client(mcp_2) as client_2:
+        task_1 = asyncio.create_task(
+            client_1.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": "payload alpha",
+                    "idempotency_key": "cross-diff-1",
+                },
+            )
+        )
+        await asyncio.wait_for(entered_backend.wait(), timeout=2.0)
+
+        with pytest.raises(Exception, match="conflict|different request payload"):
+            await client_2.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": "payload beta",
+                    "idempotency_key": "cross-diff-1",
+                },
+            )
+        assert backend_invocations == 1
+
+        release_backend.set()
+        res_1 = await task_1
+        assert res_1.data["threadId"] == "thread-1"
+        assert backend_invocations == 1
+        assert len(fake_client.started) == 1
+
+
+@pytest.mark.asyncio
+async def test_f2_post_creation_persistence_failure_fails_closed_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+    mcp_1 = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+
+    real_write = os.write
+    fail_completed_write = True
+
+    def failing_write(fd: int, data: Any) -> int:
+        raw = bytes(data)
+        if fail_completed_write and b'"thread-1"' in raw:
+            raise OSError("No space left on device")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", failing_write)
+
+    payload = {
+        "project_id": "p-allowed-a",
+        "message": "create once only",
+        "idempotency_key": "persist-fail-1",
+    }
+
+    async with Client(mcp_1) as client_1:
+        with pytest.raises(Exception) as first_exc:
+            await client_1.call_tool("t3_start_thread", payload)
+        first_msg = str(first_exc.value)
+        assert "thread-1" in first_msg
+        assert "reconcil" in first_msg.lower() or "do not retry blindly" in first_msg.lower()
+        assert len(fake_client.started) == 1
+
+        # Even after disk recovers, retry on the SAME instance must fail closed (never create thread-2).
+        fail_completed_write = False
+        with pytest.raises(Exception, match="in[ _-]?flight|reconcil"):
+            await client_1.call_tool("t3_start_thread", payload)
+        assert len(fake_client.started) == 1
+
+    # Retry on a BRAND-NEW instance pointing to the same state_dir must also fail closed.
+    store_new = IdempotencyStore(settings.state_dir)
+    mcp_2 = create_mcp_server(
+        settings,
+        t3_client=fake_client,
+        audit_logger=AuditLogger(settings.state_dir),
+        idempotency_store=store_new,
+    )
+    async with Client(mcp_2) as client_2:
+        with pytest.raises(Exception, match="in[ _-]?flight|reconcil"):
+            await client_2.call_tool("t3_start_thread", payload)
+        assert len(fake_client.started) == 1
+
+
+@pytest.mark.asyncio
+async def test_f3_sanitization_preserves_structured_ids_when_message_matches_prefix(
+    tmp_path: Path,
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+
+    async def structured_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        fake_client.started.append({"projectId": project_id, "message": message, **kwargs})
+        return {
+            "threadId": "thread-1",
+            "projectId": project_id,
+            "status": "running",
+            "title": f"Work on {message} now",
+            "thread": {
+                "threadId": "thread-1",
+                "projectId": project_id,
+                "status": "running",
+                "title": f"Nested {message}",
+            },
+        }
+
+    fake_client.start_thread = structured_start_thread  # type: ignore[method-assign]
+    mcp = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+
+    async with Client(mcp) as client:
+        for key, msg in (("f3-thread", "thread"), ("f3-task", "task")):
+            created = await client.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": msg,
+                    "idempotency_key": key,
+                },
+            )
+            assert created.data["threadId"] == "thread-1"
+            assert created.data["projectId"] == "p-allowed-a"
+            assert created.data["thread"]["threadId"] == "thread-1"
+            assert created.data["title"] == "Work on [REDACTED] now"
+            assert created.data["thread"]["title"] == "Nested [REDACTED]"
+
+            replayed = await client.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": msg,
+                    "idempotency_key": key,
+                },
+            )
+            assert replayed.data == created.data
+            assert replayed.data["threadId"] == "thread-1"
+            assert replayed.data["thread"]["threadId"] == "thread-1"
+
+    assert len(fake_client.started) == 2
+
+
+@pytest.mark.asyncio
+async def test_f4_oauth_clients_with_same_github_login_are_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import t3_dispatcher.server as server_mod
+
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+    mcp = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+
+    current_token: AccessToken | None = None
+    monkeypatch.setattr(server_mod, "get_access_token", lambda: current_token)
+
+    tok_a = AccessToken(
+        token="tok-a",
+        client_id="client-a",
+        scopes=["user"],
+        claims={"login": "jeff"},
+    )
+    tok_b = AccessToken(
+        token="tok-b",
+        client_id="client-b",
+        scopes=["user"],
+        claims={"login": "jeff"},
+    )
+
+    async with Client(mcp) as client:
+        # Client A creates thread-1 under shared key.
+        current_token = tok_a
+        res_a1 = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": "same prompt",
+                "idempotency_key": "shared-oauth-key",
+            },
+        )
+        assert res_a1.data["threadId"] == "thread-1"
+
+        # Client B with SAME GitHub login and SAME key + payload must NOT cross-replay client-a.
+        current_token = tok_b
+        res_b1 = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": "same prompt",
+                "idempotency_key": "shared-oauth-key",
+            },
+        )
+        assert res_b1.data["threadId"] == "thread-2"
+
+        # Client B with DIFFERENT payload on a key already used by Client A must NOT conflict.
+        current_token = tok_a
+        res_a_other = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": "prompt from client a",
+                "idempotency_key": "shared-conflict-check",
+            },
+        )
+        assert res_a_other.data["threadId"] == "thread-3"
+
+        current_token = tok_b
+        res_b_other = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": "different prompt from client b",
+                "idempotency_key": "shared-conflict-check",
+            },
+        )
+        assert res_b_other.data["threadId"] == "thread-4"
+
+        # Each client still replays strictly within its own (client_id, actor) scope.
+        current_token = tok_a
+        replay_a = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": "same prompt",
+                "idempotency_key": "shared-oauth-key",
+            },
+        )
+        assert replay_a.data["threadId"] == "thread-1"
+
+        current_token = tok_b
+        replay_b = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": "same prompt",
+                "idempotency_key": "shared-oauth-key",
+            },
+        )
+        assert replay_b.data["threadId"] == "thread-2"
+
+        # Delimiter collision resistance: ("a:b", "c") vs ("a", "b:c") must stay isolated.
+        current_token = AccessToken(
+            token="tok-delim-1", client_id="a:b", scopes=["user"], claims={"login": "c"}
+        )
+        delim_1 = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": "delim prompt",
+                "idempotency_key": "delim-key",
+            },
+        )
+        current_token = AccessToken(
+            token="tok-delim-2", client_id="a", scopes=["user"], claims={"login": "b:c"}
+        )
+        delim_2 = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-allowed-a",
+                "message": "delim prompt",
+                "idempotency_key": "delim-key",
+            },
+        )
+        assert delim_1.data["threadId"] != delim_2.data["threadId"]
+
+    assert len(fake_client.started) == 6
+
+
+@pytest.mark.asyncio
+async def test_completed_persisted_before_post_mutation_audit_failure_prevents_duplicate_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path)
+    mcp = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+
+    real_record = audit.record
+    fail_audit = True
+
+    def maybe_fail_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        if fail_audit:
+            raise OSError("No space left on device")
+        return real_record(*args, **kwargs)
+
+    monkeypatch.setattr(audit, "record", maybe_fail_record)
+
+    payload = {
+        "project_id": "p-allowed-a",
+        "message": "launch with idempotency and audit failure",
+        "idempotency_key": "audit-fail-after-complete",
+    }
+
+    async with Client(mcp) as client:
+        with pytest.raises(Exception) as exc_info:
+            await client.call_tool("t3_start_thread", payload)
+        msg = str(exc_info.value)
+        assert "executed=True" in msg
+        assert "audit_failed=True" in msg
+        assert "thread_id=thread-1" in msg
+        assert len(fake_client.started) == 1
+
+        # Once audit recovers, retry replays thread-1 without duplicating creation.
+        fail_audit = False
+        replayed = await client.call_tool("t3_start_thread", payload)
+        assert replayed.data["threadId"] == "thread-1"
+        assert len(fake_client.started) == 1
+
+
+@pytest.mark.asyncio
+async def test_f5_uncertain_start_thread_failures_keep_in_flight_and_block_duplicate_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Part A: Real T3Client.start_thread with mocked _run_cli returning empty output
+    # after backend already created thread-1 -> T3ClientError must keep in_flight fail-closed.
+    allowed_root = tmp_path / "allowed"
+    proj_dir = allowed_root / "proj-a"
+    proj_dir.mkdir(parents=True)
+
+    t3_home = tmp_path / ".t3"
+    db_path = t3_home / "userdata" / "statev2.sqlite"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db_path)
+    con.execute(
+        """
+        CREATE TABLE projection_projects (
+            project_id TEXT PRIMARY KEY,
+            title TEXT,
+            workspace_root TEXT,
+            default_model_selection_json TEXT,
+            archived_at TEXT,
+            deleted_at TEXT,
+            created_at TEXT,
+            updated_at TEXT
+        )
+        """
+    )
+    con.execute(
+        "INSERT INTO projection_projects VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("p-allowed-a", "Proj A", str(proj_dir), None, None, None, "2026-01-01", "2026-01-02"),
+    )
+    con.commit()
+    con.close()
+
+    real_client = T3Client(t3_home=t3_home)
+    created_on_backend: list[str] = []
+
+    async def empty_output_after_side_effect(
+        args: list[str], *, stdin_bytes: bytes | None = None
+    ) -> str:
+        created_on_backend.append(f"thread-{len(created_on_backend) + 1}")
+        return ""  # Empty stdout after thread was already created -> T3ClientError
+
+    monkeypatch.setattr(real_client, "_run_cli", empty_output_after_side_effect)
+
+    state_dir = tmp_path / "state-f5-real"
+    settings = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+            "T3_DISPATCHER_STATE_DIR": str(state_dir),
+            "T3_DISPATCHER_T3_HOME": str(t3_home),
+            "T3_DISPATCHER_INSECURE_NO_AUTH": "true",
+        }
+    )
+    audit = AuditLogger(state_dir)
+    store = IdempotencyStore(state_dir)
+    mcp = create_mcp_server(
+        settings, t3_client=real_client, audit_logger=audit, idempotency_store=store
+    )
+
+    payload_cli = {
+        "project_id": "p-allowed-a",
+        "message": "create once despite empty cli output",
+        "idempotency_key": "f5-empty-cli-1",
+    }
+    async with Client(mcp) as client:
+        with pytest.raises(Exception, match="in_flight|reconcil"):
+            await client.call_tool("t3_start_thread", payload_cli)
+
+        assert created_on_backend == ["thread-1"]
+        records = [
+            json.loads(line)
+            for line in store.path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert [r["status"] for r in records] == ["in_flight"]
+
+        # Retry MUST fail closed with IdempotencyInFlightError and NEVER create thread-2.
+        with pytest.raises(Exception, match="in[ _-]?flight|reconcil"):
+            await client.call_tool("t3_start_thread", payload_cli)
+        assert created_on_backend == ["thread-1"]
+
+    # Part B: Generic RuntimeError, TimeoutError, and CancelledError from start_thread
+    # must all preserve in_flight fail-closed without calling abort().
+    for label, exc_factory in (
+        ("runtime", lambda: RuntimeError("connection dropped after dispatch")),
+        ("timeout", lambda: TimeoutError("timed out waiting for reply")),
+        ("cancelled", lambda: asyncio.CancelledError("cancelled mid-flight")),
+    ):
+        env_dir = tmp_path / f"f5-{label}"
+        s_env, fake_c, aud, st = _build_idempotency_test_env(env_dir)
+        backend_calls = 0
+
+        async def uncertain_start(
+            project_id: str, message: str, **kwargs: Any
+        ) -> dict[str, Any]:
+            nonlocal backend_calls
+            backend_calls += 1
+            raise exc_factory()
+
+        fake_c.start_thread = uncertain_start  # type: ignore[method-assign]
+        srv = create_mcp_server(
+            s_env, t3_client=fake_c, audit_logger=aud, idempotency_store=st
+        )
+        req = {
+            "project_id": "p-allowed-a",
+            "message": f"uncertain-{label}",
+            "idempotency_key": f"f5-key-{label}",
+        }
+        async with Client(srv) as cl:
+            with pytest.raises(Exception, match="in_flight|reconcil"):
+                await cl.call_tool("t3_start_thread", req)
+            assert backend_calls == 1
+            recs = [
+                json.loads(line)
+                for line in st.path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            assert [r["status"] for r in recs] == ["in_flight"]
+
+            with pytest.raises(Exception, match="in[ _-]?flight|reconcil"):
+                await cl.call_tool("t3_start_thread", req)
+            assert backend_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_f6_server_fsync_failure_in_complete_and_abort_stays_consistent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. fsync failure in complete(): rolls back completed line, keeps only in_flight,
+    #    retry fails closed with IdempotencyInFlightError (no contradictory replay).
+    settings, fake_client, audit, store = _build_idempotency_test_env(tmp_path / "complete")
+    mcp = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+    real_fsync = os.fsync
+    fsync_calls = 0
+
+    def fail_second_fsync(fd: int) -> None:
+        nonlocal fsync_calls
+        fsync_calls += 1
+        if fsync_calls == 2:  # 1st is reserve(), 2nd is complete()
+            raise OSError("sync failed")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_second_fsync)
+    payload = {
+        "project_id": "p-allowed-a",
+        "message": "f6 complete sync fail",
+        "idempotency_key": "f6-complete-1",
+    }
+    async with Client(mcp) as client:
+        with pytest.raises(Exception) as exc_info:
+            await client.call_tool("t3_start_thread", payload)
+        msg = str(exc_info.value)
+        assert "executed=True" in msg
+        assert "in_flight" in msg
+        assert "reconcil" in msg.lower()
+        assert len(fake_client.started) == 1
+
+        monkeypatch.setattr(os, "fsync", real_fsync)
+        recs = [
+            json.loads(line)
+            for line in store.path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert [r["status"] for r in recs] == ["in_flight"]
+
+        with pytest.raises(Exception, match="in[ _-]?flight|reconcil"):
+            await client.call_tool("t3_start_thread", payload)
+        assert len(fake_client.started) == 1
+
+    # 2. fsync failure in abort() (pre-effect failure): rolls back aborted line,
+    #    keeps only in_flight, retry fails closed with 0 extra backend calls.
+    settings_a, fake_a, audit_a, store_a = _build_idempotency_test_env(tmp_path / "abort")
+
+    class PreEffectFailure(RuntimeError):
+        before_effect = True
+
+    abort_backend_calls = 0
+
+    async def pre_effect_fail(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        nonlocal abort_backend_calls
+        abort_backend_calls += 1
+        raise PreEffectFailure("pre-effect reject")
+
+    fake_a.start_thread = pre_effect_fail  # type: ignore[method-assign]
+    mcp_a = create_mcp_server(
+        settings_a, t3_client=fake_a, audit_logger=audit_a, idempotency_store=store_a
+    )
+    fsync_calls_a = 0
+
+    def fail_abort_fsync(fd: int) -> None:
+        nonlocal fsync_calls_a
+        fsync_calls_a += 1
+        if fsync_calls_a == 2:  # 1st is reserve(), 2nd is abort()
+            raise OSError("sync failed")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_abort_fsync)
+    payload_a = {
+        "project_id": "p-allowed-a",
+        "message": "f6 abort sync fail",
+        "idempotency_key": "f6-abort-1",
+    }
+    async with Client(mcp_a) as client_a:
+        with pytest.raises(Exception, match="in_flight|reconcil"):
+            await client_a.call_tool("t3_start_thread", payload_a)
+        assert abort_backend_calls == 1
+
+        monkeypatch.setattr(os, "fsync", real_fsync)
+        recs_a = [
+            json.loads(line)
+            for line in store_a.path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert [r["status"] for r in recs_a] == ["in_flight"]
+
+        with pytest.raises(Exception, match="in[ _-]?flight|reconcil"):
+            await client_a.call_tool("t3_start_thread", payload_a)
+        assert abort_backend_calls == 1
+
+    # 3. Both fsync AND ftruncate fail in complete() and abort(): errors must report
+    #    rollback failure and uncertain state instead of falsely claiming reservation remains in_flight.
+    settings_d, fake_d, audit_d, store_d = _build_idempotency_test_env(tmp_path / "double")
+    mcp_d = create_mcp_server(
+        settings_d, t3_client=fake_d, audit_logger=audit_d, idempotency_store=store_d
+    )
+    fsync_calls_d = 0
+
+    def fail_double_fsync(fd: int) -> None:
+        nonlocal fsync_calls_d
+        fsync_calls_d += 1
+        if fsync_calls_d == 2:
+            raise OSError("sync failed")
+        real_fsync(fd)
+
+    def fail_ftruncate(fd: int, length: int) -> None:
+        raise OSError("truncate failed")
+
+    monkeypatch.setattr(os, "fsync", fail_double_fsync)
+    monkeypatch.setattr(os, "ftruncate", fail_ftruncate)
+    async with Client(mcp_d) as client_d:
+        with pytest.raises(Exception) as double_exc:
+            await client_d.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": "f6 double fail",
+                    "idempotency_key": "f6-double-1",
+                },
+            )
+        double_msg = str(double_exc.value).lower()
+        assert "rollback" in double_msg
+        assert "uncertain" in double_msg
+        assert "remains in_flight" not in double_msg
+
+    # Double failure on abort() via server.py as well:
+    settings_da, fake_da, audit_da, store_da = _build_idempotency_test_env(tmp_path / "double-abort")
+    fake_da.start_thread = pre_effect_fail  # type: ignore[method-assign]
+    mcp_da = create_mcp_server(
+        settings_da, t3_client=fake_da, audit_logger=audit_da, idempotency_store=store_da
+    )
+    fsync_calls_da = 0
+
+    def fail_double_abort_fsync(fd: int) -> None:
+        nonlocal fsync_calls_da
+        fsync_calls_da += 1
+        if fsync_calls_da == 2:
+            raise OSError("sync failed")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_double_abort_fsync)
+    monkeypatch.setattr(os, "ftruncate", fail_ftruncate)
+    async with Client(mcp_da) as client_da:
+        with pytest.raises(Exception) as double_abort_exc:
+            await client_da.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": "f6 double abort fail",
+                    "idempotency_key": "f6-double-abort-1",
+                },
+            )
+        double_abort_msg = str(double_abort_exc.value).lower()
+        assert "rollback" in double_abort_msg
+        assert "uncertain" in double_abort_msg
+        assert "remains in_flight" not in double_abort_msg
+
+
+@pytest.mark.asyncio
+async def test_f7_fastmcp_stderr_audit_and_response_never_leak_prompt_or_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    secret_prompt = "SYNTHETICPROMPT"
+    secret_token = "ghp_1234567890"
+    toxic_err = f"{secret_prompt} token={secret_token}"
+
+    # 1. complete() raises OSError containing prompt + token
+    settings_1, fake_1, audit_1, store_1 = _build_idempotency_test_env(tmp_path / "f7-complete")
+    mcp_1 = create_mcp_server(
+        settings_1, t3_client=fake_1, audit_logger=audit_1, idempotency_store=store_1
+    )
+
+    def toxic_complete(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise OSError(toxic_err)
+
+    monkeypatch.setattr(store_1, "complete", toxic_complete)
+    capsys.readouterr()
+    async with Client(mcp_1) as client_1:
+        with pytest.raises(Exception) as exc_1:
+            await client_1.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": secret_prompt,
+                    "idempotency_key": "f7-complete-key",
+                },
+            )
+    err_1 = capsys.readouterr().err
+    resp_1 = str(exc_1.value)
+    audit_text_1 = audit_1.path.read_text(encoding="utf-8")
+    store_text_1 = store_1.path.read_text(encoding="utf-8")
+    assert err_1  # Confirm FastMCP actually logged the tool error to stderr
+    for blob in (resp_1, audit_text_1, store_text_1, err_1):
+        assert secret_prompt not in blob
+        assert secret_token not in blob
+
+    # 2. start_thread() raises uncertain error containing prompt + token
+    settings_2, fake_2, audit_2, store_2 = _build_idempotency_test_env(tmp_path / "f7-start")
+
+    async def toxic_start(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError(toxic_err)
+
+    fake_2.start_thread = toxic_start  # type: ignore[method-assign]
+    mcp_2 = create_mcp_server(
+        settings_2, t3_client=fake_2, audit_logger=audit_2, idempotency_store=store_2
+    )
+    capsys.readouterr()
+    async with Client(mcp_2) as client_2:
+        with pytest.raises(Exception) as exc_2:
+            await client_2.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": secret_prompt,
+                    "idempotency_key": "f7-start-key",
+                },
+            )
+    err_2 = capsys.readouterr().err
+    resp_2 = str(exc_2.value)
+    audit_text_2 = audit_2.path.read_text(encoding="utf-8")
+    store_text_2 = store_2.path.read_text(encoding="utf-8")
+    assert err_2
+    for blob in (resp_2, audit_text_2, store_text_2, err_2):
+        assert secret_prompt not in blob
+        assert secret_token not in blob
+
+    # 3. abort() raises OSError containing prompt + token on pre-effect failure
+    settings_3, fake_3, audit_3, store_3 = _build_idempotency_test_env(tmp_path / "f7-abort")
+
+    class PreEffectToxic(RuntimeError):
+        before_effect = True
+
+    async def toxic_pre_effect(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise PreEffectToxic(toxic_err)
+
+    def toxic_abort(*args: Any, **kwargs: Any) -> None:
+        raise OSError(toxic_err)
+
+    fake_3.start_thread = toxic_pre_effect  # type: ignore[method-assign]
+    monkeypatch.setattr(store_3, "abort", toxic_abort)
+    mcp_3 = create_mcp_server(
+        settings_3, t3_client=fake_3, audit_logger=audit_3, idempotency_store=store_3
+    )
+    capsys.readouterr()
+    async with Client(mcp_3) as client_3:
+        with pytest.raises(Exception) as exc_3:
+            await client_3.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": secret_prompt,
+                    "idempotency_key": "f7-abort-key",
+                },
+            )
+    err_3 = capsys.readouterr().err
+    resp_3 = str(exc_3.value)
+    audit_text_3 = audit_3.path.read_text(encoding="utf-8")
+    store_text_3 = store_3.path.read_text(encoding="utf-8")
+    assert err_3
+    for blob in (resp_3, audit_text_3, store_text_3, err_3):
+        assert secret_prompt not in blob
+        assert secret_token not in blob
+
+    # 4. Pre-effect start_thread() error when abort() succeeds: raw error still redacted in stderr.
+    settings_4, fake_4, audit_4, store_4 = _build_idempotency_test_env(tmp_path / "f7-pre-ok-abort")
+    fake_4.start_thread = toxic_pre_effect  # type: ignore[method-assign]
+    mcp_4 = create_mcp_server(
+        settings_4, t3_client=fake_4, audit_logger=audit_4, idempotency_store=store_4
+    )
+    capsys.readouterr()
+    async with Client(mcp_4) as client_4:
+        with pytest.raises(Exception) as exc_4:
+            await client_4.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": secret_prompt,
+                    "idempotency_key": "f7-pre-key",
+                },
+            )
+    err_4 = capsys.readouterr().err
+    resp_4 = str(exc_4.value)
+    audit_text_4 = audit_4.path.read_text(encoding="utf-8")
+    store_text_4 = store_4.path.read_text(encoding="utf-8")
+    assert err_4
+    for blob in (resp_4, audit_text_4, store_text_4, err_4):
+        assert secret_prompt not in blob
+        assert secret_token not in blob
+
+    # 5. reserve() raises OSError containing prompt + token: redacted in response, audit, and stderr.
+    settings_5, fake_5, audit_5, store_5 = _build_idempotency_test_env(tmp_path / "f7-reserve")
+
+    def toxic_reserve(*args: Any, **kwargs: Any) -> Any:
+        raise OSError(toxic_err)
+
+    monkeypatch.setattr(store_5, "reserve", toxic_reserve)
+    mcp_5 = create_mcp_server(
+        settings_5, t3_client=fake_5, audit_logger=audit_5, idempotency_store=store_5
+    )
+    capsys.readouterr()
+    async with Client(mcp_5) as client_5:
+        with pytest.raises(Exception) as exc_5:
+            await client_5.call_tool(
+                "t3_start_thread",
+                {
+                    "project_id": "p-allowed-a",
+                    "message": secret_prompt,
+                    "idempotency_key": "f7-reserve-key",
+                },
+            )
+    err_5 = capsys.readouterr().err
+    resp_5 = str(exc_5.value)
+    audit_text_5 = audit_5.path.read_text(encoding="utf-8")
+    assert err_5
+    for blob in (resp_5, audit_text_5, err_5):
+        assert secret_prompt not in blob
+        assert secret_token not in blob
