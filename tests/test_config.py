@@ -329,6 +329,78 @@ def test_client_policies_file_preserves_trailing_space_literal(tmp_path: Path) -
     assert "stripped" not in settings.client_policies.clients
 
 
+def test_client_policies_file_via_env_file_quoting_and_whitespace(
+    tmp_path: Path,
+) -> None:
+    tokens, _ = _write_tokens_and_policies(
+        tmp_path,
+        policy_name="policies.json",
+        policy_content='{"version": 1, "clients": {"stripped": {"allowed_project_ids": ["p1"]}}}',
+    )
+    spaced = tmp_path / "policies.json "
+
+    # Double-quoted trailing-space path in .env does not fall back to stripped sibling.
+    env_quoted_spaced = _write_env_file(
+        tmp_path / "quoted-spaced.env",
+        "\n".join(
+            [
+                f"T3_DISPATCHER_ALLOWED_ROOT={tmp_path}",
+                f"T3_DISPATCHER_BEARER_TOKENS_FILE={tokens}",
+                f'T3_DISPATCHER_CLIENT_POLICIES_FILE="{spaced}"',
+            ]
+        )
+        + "\n",
+    )
+    with pytest.raises(FileNotFoundError):
+        Settings.from_env({"T3_DISPATCHER_ENV_FILE": str(env_quoted_spaced)})
+
+    spaced.write_text(
+        '{"version": 1, "clients": {"spaced": {"allowed_project_ids": ["p2"]}}}',
+        encoding="utf-8",
+    )
+    os.chmod(spaced, 0o600)
+    settings_spaced = Settings.from_env(
+        {"T3_DISPATCHER_ENV_FILE": str(env_quoted_spaced)}
+    )
+    assert settings_spaced.client_policies_file == spaced
+    assert settings_spaced.client_policies is not None
+    assert "spaced" in settings_spaced.client_policies.clients
+    assert "stripped" not in settings_spaced.client_policies.clients
+
+    # Double-quoted whitespace-only value in .env is preserved by python-dotenv and rejected.
+    env_quoted_ws = _write_env_file(
+        tmp_path / "quoted-ws.env",
+        "\n".join(
+            [
+                f"T3_DISPATCHER_ALLOWED_ROOT={tmp_path}",
+                f"T3_DISPATCHER_BEARER_TOKENS_FILE={tokens}",
+                'T3_DISPATCHER_CLIENT_POLICIES_FILE="   "',
+            ]
+        )
+        + "\n",
+    )
+    with pytest.raises(ValueError, match="T3_DISPATCHER_CLIENT_POLICIES_FILE"):
+        Settings.from_env({"T3_DISPATCHER_ENV_FILE": str(env_quoted_ws)})
+
+    # Unquoted whitespace-only value in .env is stripped to "" by python-dotenv (treated as unset).
+    env_unquoted_ws = _write_env_file(
+        tmp_path / "unquoted-ws.env",
+        "\n".join(
+            [
+                f"T3_DISPATCHER_ALLOWED_ROOT={tmp_path}",
+                f"T3_DISPATCHER_BEARER_TOKENS_FILE={tokens}",
+                "T3_DISPATCHER_CLIENT_POLICIES_FILE=   ",
+            ]
+        )
+        + "\n",
+    )
+    settings_unquoted_ws = Settings.from_env(
+        {"T3_DISPATCHER_ENV_FILE": str(env_unquoted_ws)}
+    )
+    assert settings_unquoted_ws.client_policies_file is None
+    assert settings_unquoted_ws.client_policies is None
+
+
 def test_client_policies_file_rejected_with_insecure_no_auth_or_no_auth(
     tmp_path: Path,
 ) -> None:

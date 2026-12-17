@@ -15,7 +15,6 @@ from t3_dispatcher.audit import AuditLogger
 from t3_dispatcher.policy import (
     CLIENT_POLICIES_SCHEMA_VERSION,
     MAX_CLIENT_ID_LEN,
-    MAX_CLIENT_POLICIES_BYTES,
     MAX_PROJECT_ID_LEN,
     ClientPolicy,
     ClientPolicyRegistry,
@@ -374,37 +373,33 @@ class TestLoadClientPoliciesFile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
 
-            # Over 64 KiB rejected.
-            oversized = _write_policy_file(
-                base / "big.json",
-                b" " * (MAX_CLIENT_POLICIES_BYTES + 1),
-                mode=0o600,
-            )
-            with self.assertRaises(ValueError):
-                load_client_policies_file(oversized)
-
-            # Exact 64 KiB accepted (valid JSON padded with spaces).
+            # Exact 65_536 bytes accepted (valid JSON version 1 padded with JSON whitespace).
             core = b'{"version":1,"clients":{}}'
-            exact = _write_policy_file(
-                base / "exact.json",
-                core + b" " * (MAX_CLIENT_POLICIES_BYTES - len(core)),
-                mode=0o600,
-            )
+            exact_bytes = core + b" " * (65_536 - len(core))
+            self.assertEqual(len(exact_bytes), 65_536)
+            exact = _write_policy_file(base / "exact.json", exact_bytes, mode=0o600)
             self.assertEqual(len(load_client_policies_file(exact).clients), 0)
 
-            # Read-time size check even if fstat reported <= 64 KiB.
+            # Exact 65_537 bytes rejected (valid JSON version 1 padded with JSON whitespace).
+            oversized_bytes = core + b" " * (65_537 - len(core))
+            self.assertEqual(len(oversized_bytes), 65_537)
+            oversized = _write_policy_file(base / "big.json", oversized_bytes, mode=0o600)
+            with self.assertRaisesRegex(ValueError, r"exceeds maximum size"):
+                load_client_policies_file(oversized)
+
+            # Read-time size check even if fstat reported <= 65_536 bytes and payload is valid JSON of 65_537 bytes.
             real_fstat = os.fstat
 
             def _small_fstat(fd: int) -> os.stat_result:
                 st = real_fstat(fd)
                 if stat.S_ISREG(st.st_mode):
                     items = list(st)
-                    items[6] = 10  # st_size
+                    items[6] = 65_536  # st_size <= 65_536
                     return os.stat_result(items)
                 return st
 
             with mock.patch("t3_dispatcher.policy.os.fstat", side_effect=_small_fstat):
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, r"exceeds maximum size"):
                     load_client_policies_file(oversized)
 
             # Invalid UTF-8.
@@ -427,14 +422,14 @@ class TestLoadClientPoliciesFile(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_client_policies_file(p)
 
-            # JSON constants NaN / Infinity / -Infinity.
+            # JSON constants NaN / Infinity / -Infinity inside a payload with valid version == 1.
             for const in ("NaN", "Infinity", "-Infinity"):
                 p = _write_policy_file(
                     base / "const.json",
-                    f'{{"version": {const}, "clients": {{}}}}',
+                    f'{{"version": 1, "clients": {{"bot": {{"allowed_project_ids": [{const}]}}}}}}',
                     mode=0o600,
                 )
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, r"Invalid JSON constant"):
                     load_client_policies_file(p)
 
     def test_strict_schema_validation(self) -> None:
@@ -459,6 +454,8 @@ class TestLoadClientPoliciesFile(unittest.TestCase):
                 {"version": 1, "clients": {"bad id": {"allowed_project_ids": []}}},
                 {"version": 1, "clients": {"bad\nid": {"allowed_project_ids": []}}},
                 {"version": 1, "clients": {"bad\x7fid": {"allowed_project_ids": []}}},
+                {"version": 1, "clients": {"bad\u0080id": {"allowed_project_ids": []}}},
+                {"version": 1, "clients": {"bad\u009fid": {"allowed_project_ids": []}}},
                 {"version": 1, "clients": {"a:b": {"allowed_project_ids": []}}},
                 {"version": 1, "clients": {"#comment": {"allowed_project_ids": []}}},
                 {"version": 1, "clients": {"a" * (MAX_CLIENT_ID_LEN + 1): {"allowed_project_ids": []}}},
@@ -472,6 +469,8 @@ class TestLoadClientPoliciesFile(unittest.TestCase):
                 {"version": 1, "clients": {"bot": {"allowed_project_ids": [""]}}},
                 {"version": 1, "clients": {"bot": {"allowed_project_ids": ["p 1"]}}},
                 {"version": 1, "clients": {"bot": {"allowed_project_ids": ["p\x01"]}}},
+                {"version": 1, "clients": {"bot": {"allowed_project_ids": ["p\u0080"]}}},
+                {"version": 1, "clients": {"bot": {"allowed_project_ids": ["p\u009f"]}}},
                 {"version": 1, "clients": {"bot": {"allowed_project_ids": ["-flag"]}}},
                 {"version": 1, "clients": {"bot": {"allowed_project_ids": ["*"]}}},
                 {"version": 1, "clients": {"bot": {"allowed_project_ids": ["proj-*"]}}},
@@ -490,6 +489,24 @@ class TestLoadClientPoliciesFile(unittest.TestCase):
                 p = _write_policy_file(base / f"bad-{idx}.json", payload, mode=0o600)
                 with self.assertRaises(ValueError, msg=f"payload #{idx}: {payload!r}"):
                     load_client_policies_file(p)
+
+            # C1 control characters (U+0080 and U+009F) fail specifically on control-char check.
+            for ch in ("\u0080", "\u009f"):
+                p_cid = _write_policy_file(
+                    base / f"c1-cid-{ord(ch):x}.json",
+                    {"version": 1, "clients": {f"bot{ch}id": {"allowed_project_ids": []}}},
+                    mode=0o600,
+                )
+                with self.assertRaisesRegex(ValueError, r"control characters"):
+                    load_client_policies_file(p_cid)
+
+                p_pid = _write_policy_file(
+                    base / f"c1-pid-{ord(ch):x}.json",
+                    {"version": 1, "clients": {"bot": {"allowed_project_ids": [f"proj{ch}id"]}}},
+                    mode=0o600,
+                )
+                with self.assertRaisesRegex(ValueError, r"control characters"):
+                    load_client_policies_file(p_pid)
 
             # Max lengths accepted.
             valid_max = _write_policy_file(

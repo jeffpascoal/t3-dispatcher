@@ -92,6 +92,7 @@ To restrict static Bearer clients to specific T3 project IDs across all 6 MCP to
 - **Intersection only:** per-client policies only narrow `ScopePolicy` (`T3_DISPATCHER_ALLOWED_ROOT` / `T3_DISPATCHER_DENY_PATTERNS`) and never widen it.
 - **`github_oauth` unchanged:** authenticated `github_oauth` users keep global `ScopePolicy`.
 - **Startup-only & auth required:** the policy file is loaded once at startup (restart `t3-dispatcher` after editing) and cannot be combined with `T3_DISPATCHER_INSECURE_NO_AUTH=true`.
+- **`.env` quoting (`T3_DISPATCHER_ENV_FILE`):** `python-dotenv` strips unquoted leading/trailing whitespace, so paths with trailing spaces must be wrapped in double quotes (for example `T3_DISPATCHER_CLIENT_POLICIES_FILE="/path/policies.json "`); unquoted whitespace-only values are parsed as empty, whereas quoted whitespace-only values (`"   "`) are rejected at startup.
 
 ## Running Tests
 
