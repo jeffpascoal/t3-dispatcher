@@ -9,6 +9,8 @@ from typing import Mapping
 
 from dotenv import dotenv_values
 
+from .policy import ClientPolicyRegistry, load_client_policies_file
+
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
@@ -96,6 +98,8 @@ class Settings:
     allowed_redirect_uris: tuple[str, ...]
     bearer_tokens_file: Path | None
     insecure_no_auth: bool
+    client_policies_file: Path | None = None
+    client_policies: ClientPolicyRegistry | None = None
 
     @property
     def github_oauth_enabled(self) -> bool:
@@ -176,6 +180,17 @@ class Settings:
             get("T3_DISPATCHER_INSECURE_NO_AUTH"), default=False
         )
 
+        raw_client_policies_file = merged.get("T3_DISPATCHER_CLIENT_POLICIES_FILE")
+        client_policies_file: Path | None = None
+        client_policies: ClientPolicyRegistry | None = None
+        if raw_client_policies_file is not None and raw_client_policies_file != "":
+            if not raw_client_policies_file.strip():
+                raise ValueError(
+                    "T3_DISPATCHER_CLIENT_POLICIES_FILE must not be whitespace-only"
+                )
+            client_policies_file = Path(raw_client_policies_file).expanduser()
+            client_policies = load_client_policies_file(raw_client_policies_file)
+
         settings = cls(
             host=host,
             port=port,
@@ -199,6 +214,8 @@ class Settings:
             allowed_redirect_uris=allowed_redirect_uris,
             bearer_tokens_file=bearer_tokens_file,
             insecure_no_auth=insecure_no_auth,
+            client_policies_file=client_policies_file,
+            client_policies=client_policies,
         )
         settings.validate()
         return settings
@@ -247,3 +264,15 @@ class Settings:
                 raise ValueError(
                     "T3_DISPATCHER_INSECURE_NO_AUTH=true is only allowed on loopback hosts"
                 )
+
+        if self.client_policies_file is not None and self.client_policies is None:
+            raise ValueError(
+                "client_policies must be loaded when client_policies_file is set"
+            )
+        if self.insecure_no_auth and (
+            self.client_policies_file is not None or self.client_policies is not None
+        ):
+            raise ValueError(
+                "T3_DISPATCHER_CLIENT_POLICIES_FILE cannot be combined with "
+                "T3_DISPATCHER_INSECURE_NO_AUTH=true"
+            )

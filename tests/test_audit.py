@@ -534,3 +534,51 @@ def test_redact_reason_fails_closed_when_iteration_limit_reached(
 
     monkeypatch.undo()
     assert redact_reason(result) == "[REDACTED]"
+
+
+def test_record_client_id_included_when_provided_and_omitted_when_none(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    logger_instance = AuditLogger(tmp_path / "state-client-id")
+
+    with caplog.at_level(logging.INFO, logger="t3_dispatcher.audit"):
+        omitted = logger_instance.record(
+            tool="t3_list_projects",
+            actor="local-unauthenticated",
+            auth_method="none",
+            decision="allow",
+            duration_ms=2,
+        )
+        explicit_none = logger_instance.record(
+            tool="t3_list_projects",
+            actor="local-unauthenticated",
+            auth_method="none",
+            client_id=None,
+            decision="allow",
+            duration_ms=3,
+        )
+        present = logger_instance.record(
+            tool="t3_list_projects",
+            actor="aquiles",
+            auth_method="bearer",
+            client_id="aquiles",
+            decision="deny",
+            reason="Bearer client is not authorized by client policy",
+            duration_ms=4,
+        )
+
+    assert "client_id" not in omitted
+    assert "client_id" not in explicit_none
+    assert present["client_id"] == "aquiles"
+
+    stored = [
+        json.loads(line)
+        for line in logger_instance.path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(stored) == 3
+    assert "client_id" not in stored[0]
+    assert "client_id" not in stored[1]
+    assert stored[2]["client_id"] == "aquiles"
+    assert len(caplog.records) == 3
+    assert json.loads(caplog.records[2].getMessage())["client_id"] == "aquiles"

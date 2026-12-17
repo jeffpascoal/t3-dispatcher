@@ -26,7 +26,7 @@ from .idempotency import (
     sanitize_start_thread_response,
     validate_idempotency_key,
 )
-from .policy import PolicyError, ScopePolicy
+from .policy import ClientPolicy, PolicyError, ScopePolicy
 from .t3_client import (
     T3Client,
     T3ClientError,
@@ -50,10 +50,27 @@ def _current_identity() -> tuple[str, str, str | None]:
         return ("local-unauthenticated", "none", None)
     claims = token.claims or {}
     client_id = str(token.client_id) if token.client_id is not None else ""
+    auth_method_claim = claims.get("auth_method")
+    if auth_method_claim == "bearer":
+        return (str(token.subject or token.client_id or "unknown"), "bearer", client_id)
     login = claims.get("login")
-    if login:
-        return (str(login), "github_oauth", client_id)
-    method = str(claims.get("auth_method") or "bearer")
+    if (
+        isinstance(login, str)
+        and login.strip()
+        and auth_method_claim in (None, "", "github_oauth")
+    ):
+        return (login.strip(), "github_oauth", client_id)
+    if auth_method_claim == "github_oauth":
+        return (
+            str(token.subject or token.client_id or "unknown"),
+            "invalid_github_oauth",
+            client_id,
+        )
+    method = (
+        str(auth_method_claim)
+        if isinstance(auth_method_claim, str) and auth_method_claim.strip()
+        else "bearer"
+    )
     return (str(token.subject or token.client_id or "unknown"), method, client_id)
 
 
@@ -112,6 +129,19 @@ def create_mcp_server(
     audit_logger: AuditLogger | None = None,
     idempotency_store: IdempotencyStore | None = None,
 ) -> FastMCP:
+    if settings.client_policies_file is not None and settings.client_policies is None:
+        raise ValueError(
+            "client_policies must be loaded when client_policies_file is set"
+        )
+    if settings.insecure_no_auth and (
+        settings.client_policies_file is not None or settings.client_policies is not None
+    ):
+        raise ValueError(
+            "T3_DISPATCHER_CLIENT_POLICIES_FILE cannot be combined with "
+            "T3_DISPATCHER_INSECURE_NO_AUTH=true"
+        )
+    client_policies = settings.client_policies
+
     policy = ScopePolicy(
         allowed_root=settings.allowed_root,
         deny_patterns=settings.deny_patterns,
@@ -140,7 +170,23 @@ def create_mcp_server(
         auth=auth,
     )
 
-    def _require_allowed_project(project_id: str) -> dict[str, Any]:
+    def _resolve_client_policy(
+        auth_method: str, client_id: str | None
+    ) -> ClientPolicy | None:
+        if client_policies is None:
+            return None
+        return client_policies.resolve_for_identity(
+            auth_method=auth_method,
+            client_id=client_id,
+        )
+
+    def _require_allowed_project(
+        project_id: str,
+        *,
+        client_policy: ClientPolicy | None = None,
+    ) -> dict[str, Any]:
+        if client_policy is not None:
+            client_policy.assert_project_allowed(project_id)
         project = client.find_project_by_id(project_id, include_archived=True)
         if project is None:
             raise PolicyError(f"Unknown projectId: {project_id}")
@@ -153,6 +199,7 @@ def create_mcp_server(
         actor: str,
         auth_method: str,
         duration_ms: int,
+        client_id: str | None = None,
         project_id: str | None = None,
         thread_id: str | None = None,
         provider: str | None = None,
@@ -164,6 +211,7 @@ def create_mcp_server(
                 tool=tool,
                 actor=actor,
                 auth_method=auth_method,
+                client_id=client_id,
                 project_id=project_id,
                 thread_id=thread_id,
                 provider=provider,
@@ -184,17 +232,24 @@ def create_mcp_server(
     def t3_list_projects(include_archived: bool = False) -> dict[str, Any]:
         """List all T3 Code projects inside the allowed workspace root."""
         t0 = time.monotonic()
-        actor, auth_method = _current_actor()
+        actor, auth_method, client_id = _current_identity()
+        audit_client_id = client_id or None
         try:
+            client_policy = _resolve_client_policy(auth_method, client_id)
             projects = [
                 p.to_dict()
                 for p in client.list_projects(include_archived=include_archived)
                 if policy.is_project_allowed(p.workspace_root, title=p.title)
+                and (
+                    client_policy is None
+                    or client_policy.is_project_allowed(p.project_id)
+                )
             ]
             audit.record(
                 tool="t3_list_projects",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 decision="allow",
                 duration_ms=int((time.monotonic() - t0) * 1000),
             )
@@ -202,11 +257,23 @@ def create_mcp_server(
                 "allowedRoot": str(settings.allowed_root),
                 "projects": projects,
             }
+        except PolicyError as exc:
+            audit.record(
+                tool="t3_list_projects",
+                actor=actor,
+                auth_method=auth_method,
+                client_id=audit_client_id,
+                decision="deny",
+                reason=str(exc),
+                duration_ms=int((time.monotonic() - t0) * 1000),
+            )
+            raise
         except Exception as exc:
             audit.record(
                 tool="t3_list_projects",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 decision="error",
                 reason=str(exc),
                 duration_ms=int((time.monotonic() - t0) * 1000),
@@ -227,9 +294,13 @@ def create_mcp_server(
             create_directory: Create the directory on disk if it does not exist yet.
         """
         t0 = time.monotonic()
-        actor, auth_method = _current_actor()
+        actor, auth_method, client_id = _current_identity()
+        audit_client_id = client_id or None
         audit.ensure_ready()
         try:
+            client_policy = _resolve_client_policy(auth_method, client_id)
+            if client_policy is not None:
+                client_policy.assert_create_project_allowed()
             resolved = policy.resolve_new_project_path(path, title=title or "")
             project = await client.create_project(
                 resolved,
@@ -241,6 +312,7 @@ def create_mcp_server(
                 tool="t3_create_project",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 decision="deny",
                 reason=str(exc),
                 duration_ms=int((time.monotonic() - t0) * 1000),
@@ -251,6 +323,7 @@ def create_mcp_server(
                 tool="t3_create_project",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 decision="error",
                 reason=str(exc),
                 duration_ms=int((time.monotonic() - t0) * 1000),
@@ -261,6 +334,7 @@ def create_mcp_server(
             tool="t3_create_project",
             actor=actor,
             auth_method=auth_method,
+            client_id=audit_client_id,
             project_id=project.get("projectId") if isinstance(project, dict) else None,
             duration_ms=int((time.monotonic() - t0) * 1000),
         )
@@ -273,15 +347,18 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """List recent threads for an allowed T3 Code project, newest first."""
         t0 = time.monotonic()
-        actor, auth_method = _current_actor()
+        actor, auth_method, client_id = _current_identity()
+        audit_client_id = client_id or None
         try:
-            _require_allowed_project(project_id)
+            client_policy = _resolve_client_policy(auth_method, client_id)
+            _require_allowed_project(project_id, client_policy=client_policy)
             clamped_limit = max(1, min(limit, 50))
             threads = await client.list_threads(project_id, limit=clamped_limit)
             audit.record(
                 tool="t3_list_threads",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 project_id=project_id,
                 decision="allow",
                 duration_ms=int((time.monotonic() - t0) * 1000),
@@ -292,6 +369,7 @@ def create_mcp_server(
                 tool="t3_list_threads",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 project_id=project_id,
                 decision="deny",
                 reason=str(exc),
@@ -303,6 +381,7 @@ def create_mcp_server(
                 tool="t3_list_threads",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 project_id=project_id,
                 decision="error",
                 reason=str(exc),
@@ -326,9 +405,11 @@ def create_mcp_server(
         """Start a new T3 Code thread in an allowed project and return its metadata."""
         t0 = time.monotonic()
         actor, auth_method, client_id = _current_identity()
+        audit_client_id = client_id or None
         try:
+            client_policy = _resolve_client_policy(auth_method, client_id)
             _validate_cli_token("project_id", project_id)
-            _require_allowed_project(project_id)
+            _require_allowed_project(project_id, client_policy=client_policy)
             provider, model = policy.resolve_provider(provider, model, options)
             policy.validate_message(message)
             _validate_start_thread_cli_args(
@@ -351,6 +432,7 @@ def create_mcp_server(
                     tool="t3_start_thread",
                     actor=actor,
                     auth_method=auth_method,
+                    client_id=audit_client_id,
                     project_id=project_id,
                     provider=provider,
                     model=model,
@@ -373,6 +455,7 @@ def create_mcp_server(
                     tool="t3_start_thread",
                     actor=actor,
                     auth_method=auth_method,
+                    client_id=audit_client_id,
                     project_id=project_id,
                     provider=provider,
                     model=model,
@@ -543,6 +626,7 @@ def create_mcp_server(
                     tool="t3_start_thread",
                     actor=actor,
                     auth_method=auth_method,
+                    client_id=audit_client_id,
                     project_id=project_id,
                     thread_id=exc.thread_id,
                     provider=provider,
@@ -564,6 +648,7 @@ def create_mcp_server(
                 tool="t3_start_thread",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 project_id=project_id,
                 provider=provider,
                 model=model,
@@ -583,6 +668,7 @@ def create_mcp_server(
                 tool="t3_start_thread",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 project_id=project_id,
                 provider=provider,
                 model=model,
@@ -604,6 +690,7 @@ def create_mcp_server(
                 tool="t3_start_thread",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 project_id=project_id,
                 thread_id=thread_id,
                 provider=provider,
@@ -619,6 +706,7 @@ def create_mcp_server(
             tool="t3_start_thread",
             actor=actor,
             auth_method=auth_method,
+            client_id=audit_client_id,
             project_id=project_id,
             thread_id=thread_id,
             provider=provider,
@@ -635,16 +723,18 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Read a thread's current status and latest messages if it belongs to an allowed project."""
         t0 = time.monotonic()
-        actor, auth_method = _current_actor()
+        actor, auth_method, client_id = _current_identity()
+        audit_client_id = client_id or None
         project_id: str | None = None
         try:
+            client_policy = _resolve_client_policy(auth_method, client_id)
             meta = await client.get_thread(thread_id, messages=0)
             thread = meta.get("thread") if isinstance(meta, dict) else None
             raw_project_id = thread.get("projectId") if isinstance(thread, dict) else None
             if not isinstance(raw_project_id, str) or not raw_project_id.strip():
                 raise PolicyError("Thread does not belong to an allowed project")
             project_id = raw_project_id
-            _require_allowed_project(project_id)
+            _require_allowed_project(project_id, client_policy=client_policy)
 
             if messages <= 0:
                 data = meta
@@ -658,11 +748,13 @@ def create_mcp_server(
                     raise PolicyError(
                         "Thread projectId changed during read; refusing to return messages"
                     )
+                _require_allowed_project(data_project_id, client_policy=client_policy)
 
             audit.record(
                 tool="t3_get_thread",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 project_id=project_id,
                 thread_id=thread_id,
                 decision="allow",
@@ -674,6 +766,7 @@ def create_mcp_server(
                 tool="t3_get_thread",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 project_id=project_id,
                 thread_id=thread_id,
                 decision="deny",
@@ -686,6 +779,7 @@ def create_mcp_server(
                 tool="t3_get_thread",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 project_id=project_id,
                 thread_id=thread_id,
                 decision="error",
@@ -701,18 +795,20 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Send a follow-up message to an existing thread inside an allowed project."""
         t0 = time.monotonic()
-        actor, auth_method = _current_actor()
+        actor, auth_method, client_id = _current_identity()
+        audit_client_id = client_id or None
         project_id: str | None = None
         thread_provider: str | None = None
         audit.ensure_ready()
         try:
+            client_policy = _resolve_client_policy(auth_method, client_id)
             policy.validate_message(message)
             existing = await client.get_thread(thread_id, messages=0)
             thread = existing.get("thread") if isinstance(existing, dict) else None
             project_id = thread.get("projectId") if isinstance(thread, dict) else None
             if not project_id:
                 raise PolicyError("Thread does not belong to an allowed project")
-            _require_allowed_project(project_id)
+            _require_allowed_project(project_id, client_policy=client_policy)
             thread_provider = thread.get("providerInstanceId")
             thread_provider = str(thread_provider) if thread_provider else None
             policy.validate_thread_provider(thread_provider)
@@ -723,6 +819,7 @@ def create_mcp_server(
                 tool="t3_send_message",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 project_id=project_id,
                 thread_id=thread_id,
                 provider=thread_provider,
@@ -737,6 +834,7 @@ def create_mcp_server(
                 tool="t3_send_message",
                 actor=actor,
                 auth_method=auth_method,
+                client_id=audit_client_id,
                 project_id=project_id,
                 thread_id=thread_id,
                 provider=thread_provider,
@@ -751,6 +849,7 @@ def create_mcp_server(
             tool="t3_send_message",
             actor=actor,
             auth_method=auth_method,
+            client_id=audit_client_id,
             project_id=project_id,
             thread_id=thread_id,
             provider=thread_provider,
