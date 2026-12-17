@@ -220,6 +220,7 @@ class AuditLogger:
         auth_method: str,
         decision: str,
         duration_ms: int,
+        client_id: str | None = None,
         project_id: str | None = None,
         thread_id: str | None = None,
         provider: str | None = None,
@@ -236,6 +237,8 @@ class AuditLogger:
             "decision": decision,
             "duration_ms": duration_ms,
         }
+        if client_id is not None:
+            entry["client_id"] = client_id
         if project_id is not None:
             entry["project_id"] = project_id
         if thread_id is not None:

@@ -7,6 +7,7 @@ import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 from fastmcp import Client
@@ -19,6 +20,7 @@ from t3_dispatcher.idempotency import (
     build_idempotency_scope,
     compute_start_thread_fingerprint,
 )
+from t3_dispatcher.policy import ClientPolicy, ScopePolicy
 from t3_dispatcher.server import create_http_app, create_mcp_server
 from t3_dispatcher.t3_client import ProjectInfo, T3Client
 
@@ -2761,3 +2763,1299 @@ async def test_r5_start_thread_redacts_literal_redacted_prompt_and_nested_echoes
     assert by_key["r5-literal-redacted"]["thread"]["title"] == "Task: [REDACTED]"
     assert by_key["r5-nested-redacted-token"]["title"] == "[REDACTED]"
     assert by_key["r5-nested-redacted-token"]["thread"]["title"] == "[REDACTED]"
+
+
+def _build_client_policy_test_env(
+    tmp_path: Path,
+    *,
+    policies_payload: dict[str, Any],
+) -> tuple[Settings, FakeT3Client, AuditLogger, IdempotencyStore, Path]:
+    allowed_root = tmp_path / "allowed"
+    bruno_dir = allowed_root / "bruno-app"
+    bruno_dir.mkdir(parents=True)
+    bruno_archived_dir = allowed_root / "bruno-archived"
+    bruno_archived_dir.mkdir(parents=True)
+    other_dir = allowed_root / "other-app"
+    other_dir.mkdir(parents=True)
+    corp_dir = allowed_root / "corp-secret"
+    corp_dir.mkdir(parents=True)
+    outside_dir = tmp_path / "outside-app"
+    outside_dir.mkdir(parents=True)
+
+    tokens_file = tmp_path / "tokens.sha256"
+    tokens_file.write_text("aquiles:" + ("a" * 64) + "\n", encoding="utf-8")
+    os.chmod(tokens_file, 0o600)
+
+    policies_file = tmp_path / "super-secret-client-policies.json"
+    policies_file.write_text(json.dumps(policies_payload), encoding="utf-8")
+    os.chmod(policies_file, 0o600)
+
+    state_dir = tmp_path / "state"
+    settings = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+            "T3_DISPATCHER_STATE_DIR": str(state_dir),
+            "T3_DISPATCHER_DENY_PATTERNS": "corp",
+            "T3_DISPATCHER_BEARER_TOKENS_FILE": str(tokens_file),
+            "T3_DISPATCHER_CLIENT_POLICIES_FILE": str(policies_file),
+        }
+    )
+
+    fake_client = FakeT3Client(
+        projects=[
+            ProjectInfo("p-bruno-only", "Bruno App", str(bruno_dir)),
+            ProjectInfo(
+                "p-bruno-archived",
+                "Bruno Archived",
+                str(bruno_archived_dir),
+                archived_at="2026-01-01T00:00:00Z",
+            ),
+            ProjectInfo("p-other", "Other App", str(other_dir)),
+            ProjectInfo("p-corp", "Corp Secret", str(corp_dir)),
+            ProjectInfo("p-outside", "Outside App", str(outside_dir)),
+        ],
+        threads={
+            "th-bruno": {
+                "thread": {"threadId": "th-bruno", "projectId": "p-bruno-only", "status": "idle"},
+                "messages": [{"role": "assistant", "text": "bruno ok"}],
+            },
+            "th-other": {
+                "thread": {"threadId": "th-other", "projectId": "p-other", "status": "idle"},
+                "messages": [{"role": "assistant", "text": "other secret"}],
+            },
+            "th-corp": {
+                "thread": {"threadId": "th-corp", "projectId": "p-corp", "status": "idle"},
+                "messages": [{"role": "assistant", "text": "corp secret"}],
+            },
+            "th-outside": {
+                "thread": {"threadId": "th-outside", "projectId": "p-outside", "status": "idle"},
+                "messages": [{"role": "assistant", "text": "outside secret"}],
+            },
+        },
+    )
+    audit = AuditLogger(state_dir)
+    store = IdempotencyStore(state_dir)
+    return settings, fake_client, audit, store, policies_file
+
+
+def _read_audit_entries(audit: AuditLogger) -> list[dict[str, Any]]:
+    if not audit.path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in audit.path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _assert_audit_delta(
+    audit: AuditLogger,
+    prev_count: int,
+    *,
+    tool: str,
+    auth_method: str,
+    decision: str,
+    client_id: str | None = None,
+    expect_client_id_absent: bool = False,
+    reason_contains: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    entries = _read_audit_entries(audit)
+    assert len(entries) == prev_count + 1, (
+        f"Expected exactly 1 new audit entry for {tool}, got {len(entries) - prev_count}"
+    )
+    entry = entries[-1]
+    assert entry["tool"] == tool
+    assert entry["auth_method"] == auth_method
+    assert entry["decision"] == decision
+    if expect_client_id_absent:
+        assert "client_id" not in entry
+    else:
+        assert entry.get("client_id") == client_id
+    if decision == "allow":
+        if reason_contains is not None:
+            assert reason_contains in str(entry.get("reason", ""))
+        else:
+            assert entry.get("reason") is None
+    else:
+        reason = entry.get("reason")
+        assert isinstance(reason, str) and reason.strip()
+        if reason_contains is not None:
+            assert reason_contains in reason
+    return len(entries), entry
+
+
+def _assert_no_policy_leaks(
+    audit_text: str,
+    exception_messages: list[str],
+    *,
+    forbidden_tokens: tuple[str, ...],
+) -> None:
+    for token in forbidden_tokens:
+        assert token not in audit_text, f"Leaked {token!r} in audit.jsonl"
+        for msg in exception_messages:
+            assert token not in msg, f"Leaked {token!r} in exception message: {msg!r}"
+
+
+@pytest.mark.asyncio
+async def test_client_policy_enforced_across_all_six_tools_and_intersection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import t3_dispatcher.server as server_mod
+
+    sentinel_project_id = "p-sentinel-never-requested"
+    policies_payload = {
+        "version": 1,
+        "clients": {
+            "aquiles": {
+                "allowed_project_ids": [
+                    "p-bruno-only",
+                    "p-bruno-archived",
+                    "p-corp",
+                    "p-outside",
+                    sentinel_project_id,
+                ],
+                "allow_create_project": False,
+            },
+            "creator-bot": {
+                "allowed_project_ids": ["p-bruno-only", sentinel_project_id],
+                "allow_create_project": True,
+            },
+        },
+    }
+    settings, fake_client, audit, store, policies_file = _build_client_policy_test_env(
+        tmp_path, policies_payload=policies_payload
+    )
+    mcp = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+
+    secret_bearer_token = "bearer-super-secret-value-9999"
+    current_token: AccessToken | None = AccessToken(
+        token=secret_bearer_token,
+        client_id="aquiles",
+        scopes=["user"],
+        subject="aquiles",
+        claims={"sub": "aquiles", "auth_method": "bearer"},
+    )
+    monkeypatch.setattr(server_mod, "get_access_token", lambda: current_token)
+
+    audit_count = 0
+    exception_messages: list[str] = []
+
+    async with Client(mcp) as client:
+        # 1. t3_list_projects: intersection ScopePolicy ∩ ClientPolicy (active & archived)
+        listed_active = await client.call_tool("t3_list_projects", {})
+        assert [p["projectId"] for p in listed_active.data["projects"]] == ["p-bruno-only"]
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_list_projects",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="allow",
+        )
+
+        listed_archived = await client.call_tool(
+            "t3_list_projects", {"include_archived": True}
+        )
+        assert [p["projectId"] for p in listed_archived.data["projects"]] == [
+            "p-bruno-only",
+            "p-bruno-archived",
+        ]
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_list_projects",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="allow",
+        )
+
+        # 2. t3_create_project denied when allow_create_project=False (before resolve_new_project_path / create_project)
+        orig_resolve_new_project_path = ScopePolicy.resolve_new_project_path
+        with mock.patch.object(
+            ScopePolicy,
+            "resolve_new_project_path",
+            autospec=True,
+            side_effect=orig_resolve_new_project_path,
+        ) as resolve_spy:
+            fake_client.calls.clear()
+            with pytest.raises(Exception, match="not authorized to create projects") as exc:
+                await client.call_tool("t3_create_project", {"path": "new-by-aquiles"})
+            exception_messages.append(str(exc.value))
+            assert fake_client.calls == []
+            assert not (settings.allowed_root / "new-by-aquiles").exists()
+            resolve_spy.assert_not_called()
+            audit_count, _ = _assert_audit_delta(
+                audit,
+                audit_count,
+                tool="t3_create_project",
+                client_id="aquiles",
+                auth_method="bearer",
+                decision="deny",
+                reason_contains="not authorized to create projects",
+            )
+
+            with pytest.raises(Exception, match="not authorized to create projects") as exc:
+                await client.call_tool("t3_create_project", {"path": "../escape"})
+            exception_messages.append(str(exc.value))
+            assert fake_client.calls == []
+            resolve_spy.assert_not_called()
+            audit_count, _ = _assert_audit_delta(
+                audit,
+                audit_count,
+                tool="t3_create_project",
+                client_id="aquiles",
+                auth_method="bearer",
+                decision="deny",
+                reason_contains="not authorized to create projects",
+            )
+
+        # Allowed when allow_create_project=True, but still bounded by ScopePolicy.
+        current_token = AccessToken(
+            token=secret_bearer_token,
+            client_id="creator-bot",
+            scopes=["user"],
+            subject="creator-bot",
+            claims={"sub": "creator-bot", "auth_method": "bearer"},
+        )
+        created = await client.call_tool(
+            "t3_create_project", {"path": "bot-created", "title": "Bot Created"}
+        )
+        assert created.data["projectId"] == "proj:bot-created"
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_create_project",
+            client_id="creator-bot",
+            auth_method="bearer",
+            decision="allow",
+        )
+        with pytest.raises(Exception, match="outside") as exc:
+            await client.call_tool("t3_create_project", {"path": "../escape"})
+        exception_messages.append(str(exc.value))
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_create_project",
+            client_id="creator-bot",
+            auth_method="bearer",
+            decision="deny",
+            reason_contains="outside",
+        )
+        with pytest.raises(Exception, match="denied") as exc:
+            await client.call_tool("t3_create_project", {"path": "corp-new"})
+        exception_messages.append(str(exc.value))
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_create_project",
+            client_id="creator-bot",
+            auth_method="bearer",
+            decision="deny",
+            reason_contains="denied",
+        )
+
+        # Switch back to aquiles.
+        current_token = AccessToken(
+            token=secret_bearer_token,
+            client_id="aquiles",
+            scopes=["user"],
+            subject="aquiles",
+            claims={"sub": "aquiles", "auth_method": "bearer"},
+        )
+
+        # 3. t3_list_threads: allowed vs unauthorized (no oracle) vs intersection denied by ScopePolicy
+        threads_ok = await client.call_tool("t3_list_threads", {"project_id": "p-bruno-only"})
+        assert [t["threadId"] for t in threads_ok.data["threads"]] == ["th-bruno"]
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_list_threads",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="allow",
+        )
+
+        fake_client.calls.clear()
+        with pytest.raises(Exception) as exc_existing:
+            await client.call_tool("t3_list_threads", {"project_id": "p-other"})
+        exception_messages.append(str(exc_existing.value))
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_list_threads",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="deny",
+            reason_contains="not authorized for this project",
+        )
+        with pytest.raises(Exception) as exc_missing:
+            await client.call_tool("t3_list_threads", {"project_id": "p-does-not-exist"})
+        exception_messages.append(str(exc_missing.value))
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_list_threads",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="deny",
+            reason_contains="not authorized for this project",
+        )
+        assert str(exc_existing.value) == str(exc_missing.value)
+        assert fake_client.calls == []
+        assert "p-bruno-only" not in str(exc_existing.value)
+        assert str(policies_file) not in str(exc_existing.value)
+
+        with pytest.raises(Exception, match="denied") as exc:
+            await client.call_tool("t3_list_threads", {"project_id": "p-corp"})
+        exception_messages.append(str(exc.value))
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_list_threads",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="deny",
+            reason_contains="denied",
+        )
+        with pytest.raises(Exception, match="outside") as exc:
+            await client.call_tool("t3_list_threads", {"project_id": "p-outside"})
+        exception_messages.append(str(exc.value))
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_list_threads",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="deny",
+            reason_contains="outside",
+        )
+
+        # 4. t3_start_thread: allowed vs unauthorized vs intersection
+        started = await client.call_tool(
+            "t3_start_thread",
+            {"project_id": "p-bruno-only", "message": "hello bruno"},
+        )
+        assert started.data["projectId"] == "p-bruno-only"
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_start_thread",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="allow",
+        )
+
+        fake_client.calls.clear()
+        with (
+            mock.patch.object(store, "key_lock", wraps=store.key_lock) as key_lock_spy,
+            mock.patch.object(store, "reserve", wraps=store.reserve) as reserve_spy,
+            mock.patch.object(
+                audit, "ensure_ready", wraps=audit.ensure_ready
+            ) as ensure_ready_spy,
+        ):
+            with pytest.raises(Exception, match="not authorized for this project") as exc:
+                await client.call_tool(
+                    "t3_start_thread",
+                    {
+                        "project_id": "p-other",
+                        "message": "nope",
+                        "idempotency_key": "deny-other-key",
+                    },
+                )
+            exception_messages.append(str(exc.value))
+            assert key_lock_spy.call_count == 0
+            assert reserve_spy.call_count == 0
+            assert ensure_ready_spy.call_count == 0
+        assert fake_client.calls == []
+        assert not store.path.exists()
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_start_thread",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="deny",
+            reason_contains="not authorized for this project",
+        )
+
+        with pytest.raises(Exception, match="outside") as exc:
+            await client.call_tool(
+                "t3_start_thread", {"project_id": "p-outside", "message": "nope"}
+            )
+        exception_messages.append(str(exc.value))
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_start_thread",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="deny",
+            reason_contains="outside",
+        )
+        with pytest.raises(Exception, match="denied") as exc:
+            await client.call_tool(
+                "t3_start_thread", {"project_id": "p-corp", "message": "nope"}
+            )
+        exception_messages.append(str(exc.value))
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_start_thread",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="deny",
+            reason_contains="denied",
+        )
+
+        # 5. t3_get_thread: messages=0 & messages=5 allowed; unauthorized thread never reads messages>0 or find_project_by_id
+        fake_client.fetched.clear()
+        got_meta = await client.call_tool(
+            "t3_get_thread", {"thread_id": "th-bruno", "messages": 0}
+        )
+        assert got_meta.data["thread"]["threadId"] == "th-bruno"
+        assert got_meta.data["messages"] == []
+        assert fake_client.fetched == [("th-bruno", 0)]
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_get_thread",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="allow",
+        )
+
+        fake_client.fetched.clear()
+        got_full = await client.call_tool(
+            "t3_get_thread", {"thread_id": "th-bruno", "messages": 5}
+        )
+        assert got_full.data["thread"]["threadId"] == "th-bruno"
+        assert got_full.data["messages"] == [{"role": "assistant", "text": "bruno ok"}]
+        assert fake_client.fetched == [("th-bruno", 0), ("th-bruno", 5)]
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_get_thread",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="allow",
+        )
+
+        fake_client.calls.clear()
+        fake_client.fetched.clear()
+        with pytest.raises(Exception, match="not authorized for this project") as exc:
+            await client.call_tool(
+                "t3_get_thread", {"thread_id": "th-other", "messages": 5}
+            )
+        exception_messages.append(str(exc.value))
+        assert fake_client.fetched == [("th-other", 0)]
+        assert "find_project_by_id" not in fake_client.calls
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_get_thread",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="deny",
+            reason_contains="not authorized for this project",
+        )
+
+        with pytest.raises(Exception, match="outside") as exc:
+            await client.call_tool(
+                "t3_get_thread", {"thread_id": "th-outside", "messages": 5}
+            )
+        exception_messages.append(str(exc.value))
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_get_thread",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="deny",
+            reason_contains="outside",
+        )
+
+        # 6. t3_send_message: allowed vs unauthorized vs intersection
+        sent = await client.call_tool(
+            "t3_send_message", {"thread_id": "th-bruno", "message": "follow up"}
+        )
+        assert sent.data["queued"] is True
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_send_message",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="allow",
+        )
+
+        fake_client.calls.clear()
+        with pytest.raises(Exception, match="not authorized for this project") as exc:
+            await client.call_tool(
+                "t3_send_message", {"thread_id": "th-other", "message": "nope"}
+            )
+        exception_messages.append(str(exc.value))
+        assert fake_client.calls == ["get_thread"]
+        assert "send_message" not in fake_client.calls
+        assert "find_project_by_id" not in fake_client.calls
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_send_message",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="deny",
+            reason_contains="not authorized for this project",
+        )
+
+        with pytest.raises(Exception, match="denied") as exc:
+            await client.call_tool(
+                "t3_send_message", {"thread_id": "th-corp", "message": "nope"}
+            )
+        exception_messages.append(str(exc.value))
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_send_message",
+            client_id="aquiles",
+            auth_method="bearer",
+            decision="deny",
+            reason_contains="denied",
+        )
+
+    audit_text = audit.path.read_text(encoding="utf-8")
+    _assert_no_policy_leaks(
+        audit_text,
+        exception_messages,
+        forbidden_tokens=(
+            sentinel_project_id,
+            "allowed_project_ids",
+            secret_bearer_token,
+            str(policies_file),
+            policies_file.name,
+        ),
+    )
+    entries = _read_audit_entries(audit)
+    assert len(entries) == audit_count
+    # No deny reason leaks allowed_project_ids entries.
+    for entry in entries:
+        if entry["decision"] == "deny":
+            assert "p-bruno-archived" not in str(entry.get("reason", ""))
+            assert "p-bruno-only" not in str(entry.get("reason", ""))
+
+
+@pytest.mark.asyncio
+async def test_client_policy_unlisted_bearer_invalid_auth_and_claim_confusion_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import t3_dispatcher.server as server_mod
+
+    sentinel_project_id = "p-sentinel-never-requested"
+    policies_payload = {
+        "version": 1,
+        "clients": {
+            "aquiles": {
+                "allowed_project_ids": ["p-bruno-only", sentinel_project_id],
+                "allow_create_project": False,
+            }
+        },
+    }
+    settings, fake_client, audit, store, policies_file = _build_client_policy_test_env(
+        tmp_path, policies_payload=policies_payload
+    )
+    mcp = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+
+    current_token: AccessToken | None = None
+    monkeypatch.setattr(server_mod, "get_access_token", lambda: current_token)
+
+    denied_identities: list[tuple[str, AccessToken | None, str, str | None]] = [
+        ("none", None, "none", None),
+        (
+            "unlisted-bearer",
+            AccessToken(
+                token="tok-unlisted",
+                client_id="other-bot",
+                scopes=["user"],
+                subject="other-bot",
+                claims={"sub": "other-bot", "auth_method": "bearer"},
+            ),
+            "bearer",
+            "other-bot",
+        ),
+        (
+            "claim-confusion-unlisted-bearer-with-login",
+            AccessToken(
+                token="tok-confused",
+                client_id="other-bot",
+                scopes=["user"],
+                subject="other-bot",
+                claims={"sub": "other-bot", "auth_method": "bearer", "login": "jeff"},
+            ),
+            "bearer",
+            "other-bot",
+        ),
+        (
+            "unknown-auth-method",
+            AccessToken(
+                token="tok-unknown-method",
+                client_id="aquiles",
+                scopes=["user"],
+                subject="aquiles",
+                claims={"auth_method": "custom_jwt", "login": "jeff"},
+            ),
+            "custom_jwt",
+            "aquiles",
+        ),
+        (
+            "invalid-github-oauth-missing-login",
+            AccessToken(
+                token="tok-gh-no-login",
+                client_id="gh-client",
+                scopes=["user"],
+                subject="gh-sub",
+                claims={"auth_method": "github_oauth"},
+            ),
+            "invalid_github_oauth",
+            "gh-client",
+        ),
+        (
+            "invalid-github-oauth-none-login",
+            AccessToken(
+                token="tok-gh-none-login",
+                client_id="gh-client",
+                scopes=["user"],
+                subject="gh-sub",
+                claims={"auth_method": "github_oauth", "login": None},
+            ),
+            "invalid_github_oauth",
+            "gh-client",
+        ),
+        (
+            "invalid-github-oauth-empty-login",
+            AccessToken(
+                token="tok-gh-empty-login",
+                client_id="gh-client",
+                scopes=["user"],
+                subject="gh-sub",
+                claims={"auth_method": "github_oauth", "login": ""},
+            ),
+            "invalid_github_oauth",
+            "gh-client",
+        ),
+        (
+            "invalid-github-oauth-whitespace-login",
+            AccessToken(
+                token="tok-gh-ws-login",
+                client_id="gh-client",
+                scopes=["user"],
+                subject="gh-sub",
+                claims={"auth_method": "github_oauth", "login": "   "},
+            ),
+            "invalid_github_oauth",
+            "gh-client",
+        ),
+        (
+            "invalid-github-oauth-int-login",
+            AccessToken(
+                token="tok-gh-int-login",
+                client_id="gh-client",
+                scopes=["user"],
+                subject="gh-sub",
+                claims={"auth_method": "github_oauth", "login": 123},
+            ),
+            "invalid_github_oauth",
+            "gh-client",
+        ),
+    ]
+
+    audit_count = 0
+    exception_messages: list[str] = []
+
+    with (
+        mock.patch.object(store, "key_lock", wraps=store.key_lock) as key_lock_spy,
+        mock.patch.object(store, "reserve", wraps=store.reserve) as reserve_spy,
+        mock.patch.object(
+            audit, "ensure_ready", wraps=audit.ensure_ready
+        ) as ensure_ready_spy,
+    ):
+        async with Client(mcp) as client:
+            for label, tok, expected_method, expected_client_id in denied_identities:
+                current_token = tok
+                fake_client.calls.clear()
+                fake_client.fetched.clear()
+                for tool_name, args in (
+                    ("t3_list_projects", {}),
+                    ("t3_create_project", {"path": "should-not-create"}),
+                    ("t3_list_threads", {"project_id": "p-bruno-only"}),
+                    (
+                        "t3_start_thread",
+                        {
+                            "project_id": "p-bruno-only",
+                            "message": "hi",
+                            "idempotency_key": f"key-{label}",
+                        },
+                    ),
+                    ("t3_get_thread", {"thread_id": "th-bruno", "messages": 5}),
+                    ("t3_send_message", {"thread_id": "th-bruno", "message": ""}),
+                ):
+                    ensure_before = ensure_ready_spy.call_count
+                    with pytest.raises(Exception, match="not authorized") as exc:
+                        await client.call_tool(tool_name, args)
+                    exception_messages.append(str(exc.value))
+                    if tool_name == "t3_start_thread":
+                        assert ensure_ready_spy.call_count == ensure_before
+                        assert key_lock_spy.call_count == 0
+                        assert reserve_spy.call_count == 0
+                    audit_count, _ = _assert_audit_delta(
+                        audit,
+                        audit_count,
+                        tool=tool_name,
+                        auth_method=expected_method,
+                        decision="deny",
+                        client_id=expected_client_id,
+                        expect_client_id_absent=(expected_client_id is None),
+                        reason_contains="not authorized",
+                    )
+                assert fake_client.calls == [], f"{label} leaked backend calls: {fake_client.calls}"
+                assert fake_client.fetched == [], f"{label} leaked get_thread calls"
+                assert key_lock_spy.call_count == 0, f"{label} called store.key_lock"
+                assert reserve_spy.call_count == 0, f"{label} called store.reserve"
+                assert not store.path.exists(), f"{label} touched idempotency store"
+
+            # Claim confusion for LISTED bearer with login="jeff": stays bearer, cannot access p-other!
+            current_token = AccessToken(
+                token="tok-aquiles-confused",
+                client_id="aquiles",
+                scopes=["user"],
+                subject="aquiles",
+                claims={"sub": "aquiles", "auth_method": "bearer", "login": "jeff"},
+            )
+            listed = await client.call_tool("t3_list_projects", {})
+            assert [p["projectId"] for p in listed.data["projects"]] == ["p-bruno-only"]
+            audit_count, _ = _assert_audit_delta(
+                audit,
+                audit_count,
+                tool="t3_list_projects",
+                auth_method="bearer",
+                client_id="aquiles",
+                decision="allow",
+            )
+            with pytest.raises(Exception, match="not authorized for this project") as exc:
+                await client.call_tool("t3_list_threads", {"project_id": "p-other"})
+            exception_messages.append(str(exc.value))
+            audit_count, _ = _assert_audit_delta(
+                audit,
+                audit_count,
+                tool="t3_list_threads",
+                auth_method="bearer",
+                client_id="aquiles",
+                decision="deny",
+                reason_contains="not authorized for this project",
+            )
+
+    audit_text = audit.path.read_text(encoding="utf-8")
+    _assert_no_policy_leaks(
+        audit_text,
+        exception_messages,
+        forbidden_tokens=(
+            sentinel_project_id,
+            "allowed_project_ids",
+            str(policies_file),
+            policies_file.name,
+            "tok-unlisted",
+            "tok-confused",
+            "tok-unknown-method",
+            "tok-gh-no-login",
+            "tok-gh-none-login",
+            "tok-gh-empty-login",
+            "tok-gh-ws-login",
+            "tok-gh-int-login",
+            "tok-aquiles-confused",
+        ),
+    )
+    entries = _read_audit_entries(audit)
+    assert len(entries) == audit_count
+
+
+@pytest.mark.asyncio
+async def test_client_policy_github_oauth_valid_login_keeps_global_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import t3_dispatcher.server as server_mod
+
+    policies_payload = {
+        "version": 1,
+        "clients": {
+            "aquiles": {
+                "allowed_project_ids": ["p-bruno-only"],
+                "allow_create_project": False,
+            }
+        },
+    }
+    settings, fake_client, audit, store, _ = _build_client_policy_test_env(
+        tmp_path, policies_payload=policies_payload
+    )
+    mcp = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+
+    current_token: AccessToken | None = None
+    monkeypatch.setattr(server_mod, "get_access_token", lambda: current_token)
+
+    audit_count = 0
+    expected_other_threads = ["th-other"]
+
+    async with Client(mcp) as client:
+        for idx, claims in enumerate(
+            (
+                {"login": "jeff"},
+                {"login": "jeff", "auth_method": "github_oauth"},
+            )
+        ):
+            current_token = AccessToken(
+                token="gh-tok",
+                client_id="oauth-client-1",
+                scopes=["user"],
+                claims=claims,
+            )
+            listed = await client.call_tool("t3_list_projects", {})
+            assert sorted(p["projectId"] for p in listed.data["projects"]) == [
+                "p-bruno-only",
+                "p-other",
+            ]
+            audit_count, _ = _assert_audit_delta(
+                audit,
+                audit_count,
+                tool="t3_list_projects",
+                auth_method="github_oauth",
+                client_id="oauth-client-1",
+                decision="allow",
+            )
+
+            threads = await client.call_tool("t3_list_threads", {"project_id": "p-other"})
+            assert [t["threadId"] for t in threads.data["threads"]] == expected_other_threads
+            audit_count, _ = _assert_audit_delta(
+                audit,
+                audit_count,
+                tool="t3_list_threads",
+                auth_method="github_oauth",
+                client_id="oauth-client-1",
+                decision="allow",
+            )
+
+            started_before = len(fake_client.started)
+            start_args = {
+                "project_id": "p-other",
+                "message": f"start via github_oauth #{idx}",
+                "idempotency_key": f"gh-oauth-start-{idx}",
+            }
+            started = await client.call_tool("t3_start_thread", start_args)
+            assert started.data["projectId"] == "p-other"
+            assert len(fake_client.started) == started_before + 1
+            expected_other_threads.append(started.data["threadId"])
+            audit_count, _ = _assert_audit_delta(
+                audit,
+                audit_count,
+                tool="t3_start_thread",
+                auth_method="github_oauth",
+                client_id="oauth-client-1",
+                decision="allow",
+            )
+
+            replayed = await client.call_tool("t3_start_thread", start_args)
+            assert replayed.data == started.data
+            assert len(fake_client.started) == started_before + 1
+            audit_count, _ = _assert_audit_delta(
+                audit,
+                audit_count,
+                tool="t3_start_thread",
+                auth_method="github_oauth",
+                client_id="oauth-client-1",
+                decision="allow",
+                reason_contains="idempotent_replay",
+            )
+
+            with pytest.raises(Exception, match="outside"):
+                await client.call_tool(
+                    "t3_start_thread",
+                    {"project_id": "p-outside", "message": "blocked outside"},
+                )
+            assert len(fake_client.started) == started_before + 1
+            audit_count, _ = _assert_audit_delta(
+                audit,
+                audit_count,
+                tool="t3_start_thread",
+                auth_method="github_oauth",
+                client_id="oauth-client-1",
+                decision="deny",
+                reason_contains="outside",
+            )
+
+            got = await client.call_tool("t3_get_thread", {"thread_id": "th-other"})
+            assert got.data["thread"]["projectId"] == "p-other"
+            audit_count, _ = _assert_audit_delta(
+                audit,
+                audit_count,
+                tool="t3_get_thread",
+                auth_method="github_oauth",
+                client_id="oauth-client-1",
+                decision="allow",
+            )
+
+            sent = await client.call_tool(
+                "t3_send_message", {"thread_id": "th-other", "message": "ok"}
+            )
+            assert sent.data["queued"] is True
+            audit_count, _ = _assert_audit_delta(
+                audit,
+                audit_count,
+                tool="t3_send_message",
+                auth_method="github_oauth",
+                client_id="oauth-client-1",
+                decision="allow",
+            )
+
+        # Can create project inside ScopePolicy, still denied outside.
+        created = await client.call_tool(
+            "t3_create_project", {"path": "jeff-proj", "title": "Jeff Proj"}
+        )
+        assert created.data["projectId"] == "proj:jeff-proj"
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_create_project",
+            auth_method="github_oauth",
+            client_id="oauth-client-1",
+            decision="allow",
+        )
+        with pytest.raises(Exception, match="outside"):
+            await client.call_tool("t3_create_project", {"path": "../escape"})
+        audit_count, _ = _assert_audit_delta(
+            audit,
+            audit_count,
+            tool="t3_create_project",
+            auth_method="github_oauth",
+            client_id="oauth-client-1",
+            decision="deny",
+            reason_contains="outside",
+        )
+
+    entries = _read_audit_entries(audit)
+    assert len(entries) == audit_count
+    assert all(e["auth_method"] == "github_oauth" for e in entries)
+    assert all(e.get("client_id") == "oauth-client-1" for e in entries)
+
+
+@pytest.mark.asyncio
+async def test_client_policy_start_thread_preserves_5_4_6_order_and_blocks_post_revocation_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import t3_dispatcher.server as server_mod
+
+    # 1. Start thread while aquiles is authorized on p-bruno-only with idempotency_key.
+    settings_before, fake_client, audit, store, _ = _build_client_policy_test_env(
+        tmp_path,
+        policies_payload={
+            "version": 1,
+            "clients": {
+                "aquiles": {
+                    "allowed_project_ids": ["p-bruno-only"],
+                    "allow_create_project": False,
+                }
+            },
+        },
+    )
+    tok_aquiles = AccessToken(
+        token="tok-aq",
+        client_id="aquiles",
+        scopes=["user"],
+        subject="aquiles",
+        claims={"sub": "aquiles", "auth_method": "bearer"},
+    )
+    monkeypatch.setattr(server_mod, "get_access_token", lambda: tok_aquiles)
+
+    events: list[str] = []
+    ensure_ready_calls = 0
+    key_lock_calls = 0
+    reserve_calls = 0
+
+    orig_client_assert = ClientPolicy.assert_project_allowed
+    orig_scope_assert = ScopePolicy.assert_project_allowed
+    orig_find_project = fake_client.find_project_by_id
+    orig_start_thread = fake_client.start_thread
+    orig_ensure_ready = audit.ensure_ready
+    orig_key_lock = store.key_lock
+    orig_reserve = store.reserve
+
+    def _spy_client_assert(self: ClientPolicy, project_id: str) -> None:
+        events.append("client_policy.assert_project_allowed")
+        return orig_client_assert(self, project_id)
+
+    def _spy_scope_assert(
+        self: ScopePolicy, workspace_root: str | Path, title: str = ""
+    ) -> Path:
+        events.append("scope_policy.assert_project_allowed")
+        return orig_scope_assert(self, workspace_root, title=title)
+
+    def _spy_find_project(
+        project_id: str, *, include_archived: bool = True
+    ) -> ProjectInfo | None:
+        events.append("find_project_by_id")
+        return orig_find_project(project_id, include_archived=include_archived)
+
+    async def _spy_start_thread(
+        project_id: str, message: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        events.append("start_thread")
+        return await orig_start_thread(project_id, message, **kwargs)
+
+    def _spy_ensure_ready() -> None:
+        nonlocal ensure_ready_calls
+        ensure_ready_calls += 1
+        events.append("audit.ensure_ready")
+        return orig_ensure_ready()
+
+    def _spy_key_lock(scope_key: str, idempotency_key: str) -> Any:
+        nonlocal key_lock_calls
+        key_lock_calls += 1
+        events.append("store.key_lock")
+        return orig_key_lock(scope_key, idempotency_key)
+
+    def _spy_reserve(
+        scope_key: str,
+        idempotency_key: str,
+        project_id: str,
+        fingerprint: str,
+    ) -> Any:
+        nonlocal reserve_calls
+        reserve_calls += 1
+        events.append("store.reserve")
+        return orig_reserve(scope_key, idempotency_key, project_id, fingerprint)
+
+    monkeypatch.setattr(ClientPolicy, "assert_project_allowed", _spy_client_assert)
+    monkeypatch.setattr(ScopePolicy, "assert_project_allowed", _spy_scope_assert)
+    monkeypatch.setattr(fake_client, "find_project_by_id", _spy_find_project)
+    monkeypatch.setattr(fake_client, "start_thread", _spy_start_thread)
+    monkeypatch.setattr(audit, "ensure_ready", _spy_ensure_ready)
+    monkeypatch.setattr(store, "key_lock", _spy_key_lock)
+    monkeypatch.setattr(store, "reserve", _spy_reserve)
+
+    mcp_before = create_mcp_server(
+        settings_before, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+    async with Client(mcp_before) as client:
+        first = await client.call_tool(
+            "t3_start_thread",
+            {
+                "project_id": "p-bruno-only",
+                "message": "original prompt",
+                "idempotency_key": "revocation-key-1",
+            },
+        )
+        assert first.data["threadId"] == "thread-1"
+
+    assert events == [
+        "client_policy.assert_project_allowed",
+        "find_project_by_id",
+        "scope_policy.assert_project_allowed",
+        "audit.ensure_ready",
+        "store.key_lock",
+        "store.reserve",
+        "start_thread",
+    ]
+    assert ensure_ready_calls == 1
+    assert key_lock_calls == 1
+    assert reserve_calls == 1
+    assert store.path.exists()
+    raw_store_after_first = store.path.read_bytes()
+
+    # 2. Restart with p-bruno-only REVOKED for aquiles and test BOTH audit.jsonl mode 0600 and 0644.
+    #    Order #5 -> #4 -> #6 means PolicyError MUST fire before audit.ensure_ready (#4) and store.key_lock/reserve (#6),
+    #    and must NOT replay or reveal idempotency conflict.
+    policies_revoked = tmp_path / "policies-revoked.json"
+    policies_revoked.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "clients": {
+                    "aquiles": {
+                        "allowed_project_ids": [],
+                        "allow_create_project": False,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(policies_revoked, 0o600)
+    settings_revoked = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(settings_before.allowed_root),
+            "T3_DISPATCHER_STATE_DIR": str(settings_before.state_dir),
+            "T3_DISPATCHER_BEARER_TOKENS_FILE": str(settings_before.bearer_tokens_file),
+            "T3_DISPATCHER_CLIENT_POLICIES_FILE": str(policies_revoked),
+        }
+    )
+
+    for audit_mode in (0o600, 0o644):
+        os.chmod(audit.path, audit_mode)
+        try:
+            mcp_revoked = create_mcp_server(
+                settings_revoked,
+                t3_client=fake_client,
+                audit_logger=audit,
+                idempotency_store=store,
+            )
+            fake_client.calls.clear()
+            events.clear()
+            ensure_ready_calls = 0
+            key_lock_calls = 0
+            reserve_calls = 0
+            audit_before = len(_read_audit_entries(audit)) if audit_mode == 0o600 else 0
+
+            async with Client(mcp_revoked) as client:
+                # Same payload retry must NOT replay; must fail with PolicyError (#5 before #4/#6).
+                with pytest.raises(Exception, match="not authorized for this project"):
+                    await client.call_tool(
+                        "t3_start_thread",
+                        {
+                            "project_id": "p-bruno-only",
+                            "message": "original prompt",
+                            "idempotency_key": "revocation-key-1",
+                        },
+                    )
+                if audit_mode == 0o600:
+                    audit_before, _ = _assert_audit_delta(
+                        audit,
+                        audit_before,
+                        tool="t3_start_thread",
+                        auth_method="bearer",
+                        client_id="aquiles",
+                        decision="deny",
+                        reason_contains="not authorized for this project",
+                    )
+                # Different payload on same key must NOT leak conflict error; must fail with PolicyError.
+                with pytest.raises(Exception, match="not authorized for this project"):
+                    await client.call_tool(
+                        "t3_start_thread",
+                        {
+                            "project_id": "p-bruno-only",
+                            "message": "different prompt",
+                            "idempotency_key": "revocation-key-1",
+                        },
+                    )
+                if audit_mode == 0o600:
+                    audit_before, _ = _assert_audit_delta(
+                        audit,
+                        audit_before,
+                        tool="t3_start_thread",
+                        auth_method="bearer",
+                        client_id="aquiles",
+                        decision="deny",
+                        reason_contains="not authorized for this project",
+                    )
+
+            assert fake_client.calls == []
+            assert ensure_ready_calls == 0
+            assert key_lock_calls == 0
+            assert reserve_calls == 0
+            assert events == [
+                "client_policy.assert_project_allowed",
+                "client_policy.assert_project_allowed",
+            ]
+            assert store.path.read_bytes() == raw_store_after_first
+        finally:
+            os.chmod(audit.path, 0o600)
+
+
+@pytest.mark.asyncio
+async def test_client_policy_get_thread_revalidates_on_second_read_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import t3_dispatcher.server as server_mod
+
+    settings, base_client, audit, store, _ = _build_client_policy_test_env(
+        tmp_path,
+        policies_payload={
+            "version": 1,
+            "clients": {
+                "aquiles": {
+                    "allowed_project_ids": ["p-bruno-only"],
+                    "allow_create_project": False,
+                }
+            },
+        },
+    )
+
+    class DriftingClient(FakeT3Client):
+        def __init__(self, inner: FakeT3Client) -> None:
+            super().__init__(inner._projects, inner._threads)
+            self._scope_drift_triggered = False
+
+        async def get_thread(self, thread_id: str, *, messages: int = 5) -> dict[str, Any]:
+            self.calls.append("get_thread")
+            self.fetched.append((thread_id, messages))
+            if thread_id == "th-drift-project":
+                if messages <= 0:
+                    return {
+                        "thread": {"threadId": thread_id, "projectId": "p-bruno-only"},
+                        "messages": [],
+                    }
+                return {
+                    "thread": {"threadId": thread_id, "projectId": "p-other"},
+                    "messages": [{"role": "assistant", "text": "leaked"}],
+                }
+            if thread_id == "th-drift-scope":
+                if messages <= 0:
+                    return {
+                        "thread": {"threadId": thread_id, "projectId": "p-bruno-only"},
+                        "messages": [],
+                    }
+                # Same projectId, but project workspace moved outside allowed_root before 2nd read!
+                self._projects = [
+                    ProjectInfo("p-bruno-only", "Bruno Moved", str(tmp_path / "outside-app"))
+                    if p.project_id == "p-bruno-only"
+                    else p
+                    for p in self._projects
+                ]
+                return {
+                    "thread": {"threadId": thread_id, "projectId": "p-bruno-only"},
+                    "messages": [{"role": "assistant", "text": "leaked-after-move"}],
+                }
+            return await super().get_thread(thread_id, messages=messages)
+
+    drifting = DriftingClient(base_client)
+    tok_aquiles = AccessToken(
+        token="tok-aq",
+        client_id="aquiles",
+        scopes=["user"],
+        subject="aquiles",
+        claims={"sub": "aquiles", "auth_method": "bearer"},
+    )
+    monkeypatch.setattr(server_mod, "get_access_token", lambda: tok_aquiles)
+    mcp = create_mcp_server(
+        settings, t3_client=drifting, audit_logger=audit, idempotency_store=store
+    )
+
+    async with Client(mcp) as client:
+        with pytest.raises(Exception, match="changed"):
+            await client.call_tool(
+                "t3_get_thread", {"thread_id": "th-drift-project", "messages": 5}
+            )
+        with pytest.raises(Exception, match="outside"):
+            await client.call_tool(
+                "t3_get_thread", {"thread_id": "th-drift-scope", "messages": 5}
+            )
+
+    entries = [
+        json.loads(line)
+        for line in audit.path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [(e["tool"], e["client_id"], e["decision"]) for e in entries] == [
+        ("t3_get_thread", "aquiles", "deny"),
+        ("t3_get_thread", "aquiles", "deny"),
+    ]
