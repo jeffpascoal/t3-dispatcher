@@ -1118,3 +1118,106 @@ def test_redact_reason_cross_pattern_cartesian_product_has_zero_leaks() -> None:
             checked += 1
 
     assert checked == len(first_forms) * len(second_forms)
+
+
+def test_redact_reason_adjacent_tokens_and_unmasked_post_token_prefixes(
+    tmp_path: Path,
+) -> None:
+    from t3_dispatcher.audit import contains_secret_pattern
+
+    # QA-R4-1 (M25-adj): back-to-back known tokens keep distinct token placeholders.
+    adjacent_akia = ("AKIA" + "1" * 16) * 2
+    assert contains_secret_pattern(adjacent_akia) is True
+    adj_out = redact_reason(adjacent_akia)
+    assert adj_out == "[REDACTED_TOKEN]" * 2
+    assert redact_reason(adj_out) == adj_out
+
+    # Monotonicity guards (M27-nonmono): original-text contextual scan must be preserved.
+    monotonicity_cases = (
+        ('sk-ant-api03-123456;token="a b SECRET123"', "[REDACTED_TOKEN][REDACTED]"),
+        ("Authorization: AKIA1234567890123456 SECRET123", "Authorization: [REDACTED]"),
+    )
+    for raw, expected in monotonicity_cases:
+        assert contains_secret_pattern(raw) is True
+        once = redact_reason(raw)
+        assert once == expected
+        assert "SECRET123" not in once
+        assert redact_reason(once) == once
+
+    # Four literal Nestor cases (M26): unit redaction, idempotence, detection, and JSONL persistence.
+    nestor_cases = (
+        (
+            "secret= token= AKIA1234567890123456Bearer SECRET123",
+            "secret= [REDACTED] [REDACTED] [REDACTED]",
+        ),
+        (
+            "token= AKIA1234567890123456Bearer SECRET123",
+            "token= [REDACTED] [REDACTED]",
+        ),
+        (
+            "secret= token= SECRET123",
+            "secret= [REDACTED] [REDACTED]",
+        ),
+        (
+            "AKIA1234567890123456Bearer SECRET123",
+            "[REDACTED_TOKEN]Bearer [REDACTED]",
+        ),
+    )
+    logger_instance = AuditLogger(tmp_path / "state-nestor-r5")
+    for raw, expected in nestor_cases:
+        assert contains_secret_pattern(raw) is True
+        once = redact_reason(raw)
+        assert once == expected
+        assert redact_reason(once) == once
+        assert "SECRET123" not in once
+        assert "AKIA1234567890123456" not in once
+
+        entry = logger_instance.record(
+            tool="t3_start_thread",
+            actor="aquiles",
+            auth_method="bearer",
+            client_id="aquiles",
+            decision="error",
+            reason=f"upstream rejected {raw}",
+            duration_ms=1,
+        )
+        assert redact_reason(entry["reason"]) == entry["reason"]
+        assert "SECRET123" not in entry["reason"]
+        assert "AKIA1234567890123456" not in entry["reason"]
+
+    file_text = logger_instance.path.read_text(encoding="utf-8")
+    assert "SECRET123" not in file_text
+    assert "AKIA1234567890123456" not in file_text
+
+    # Adjacent token x post-token contextual prefix x outer KV matrix.
+    tokens = (
+        "AKIA1234567890123456",
+        "ASIA1234567890123456",
+        "sk-ant-api03-123456;",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig;",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig.",
+    )
+    prefixes = (
+        "Bearer SECRET123",
+        "Bearer:SECRET123",
+        "Bearer=SECRET123",
+        "Bearer : SECRET123",
+        "Authorization: Basic SECRET123",
+        "token=SECRET123",
+        'password="a b SECRET123"',
+        "Cookie: session=SECRET123",
+    )
+    outers = ("", "token= ", "secret= token= ")
+
+    checked = 0
+    for outer in outers:
+        for tok in tokens:
+            for prefix in prefixes:
+                raw = f"{outer}{tok}{prefix}"
+                assert contains_secret_pattern(raw) is True, f"missed detection for {raw!r}"
+                out = redact_reason(raw)
+                assert "SECRET123" not in out, f"leaked SECRET123 from {raw!r} -> {out!r}"
+                assert redact_reason(out) == out, f"non-idempotent for {raw!r} -> {out!r}"
+                checked += 1
+
+    assert checked == len(outers) * len(tokens) * len(prefixes)

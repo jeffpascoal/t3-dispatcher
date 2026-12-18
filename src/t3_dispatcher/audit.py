@@ -183,40 +183,67 @@ def message_digest(message: str | None) -> tuple[str | None, int | None]:
     return hashlib.sha256(raw).hexdigest(), len(raw)
 
 
-def _redact_reason_once(text: str) -> str:
-    """Apply a single linear simultaneous-span redaction pass over a free-form audit reason."""
-    spans: list[tuple[int, int, str]] = []
+def _collect_contextual_spans(
+    target: str, spans: list[tuple[int, int, str]]
+) -> None:
     url_spans: list[tuple[int, int]] = []
 
-    if ":" in text or "=" in text:
-        for match in _COOKIE_HEADER_RE.finditer(text):
+    if ":" in target or "=" in target:
+        for match in _COOKIE_HEADER_RE.finditer(target):
             spans.append((match.end(1), match.end(0), "[REDACTED]"))
 
-    if "://" in text and "@" in text:
-        for match in _URL_CREDENTIALS_RE.finditer(text):
+    if "://" in target and "@" in target:
+        for match in _URL_CREDENTIALS_RE.finditer(target):
             start = match.end(1)
             end = match.end(0) - 1
             url_spans.append((start, end))
             spans.append((start, end, "[REDACTED]"))
 
-    if ":" in text:
-        _append_auth_spans(text, url_spans, spans)
+    if ":" in target:
+        _append_auth_spans(target, url_spans, spans)
 
-    for pm in _BEARER_PREFIX_RE.finditer(text):
-        vm = _BEARER_VALUE_RE.match(text, pm.end())
+    for pm in _BEARER_PREFIX_RE.finditer(target):
+        vm = _BEARER_VALUE_RE.match(target, pm.end())
         if vm is not None:
             spans.append((vm.start(), vm.end(), "[REDACTED]"))
 
-    if ":" in text or "=" in text:
-        _append_kv_spans(text, _BEARER_KV_PREFIX_RE, url_spans, spans)
-        _append_kv_spans(text, _KEY_VALUE_PREFIX_RE, url_spans, spans)
+    if ":" in target or "=" in target:
+        _append_kv_spans(target, _BEARER_KV_PREFIX_RE, url_spans, spans)
+        _append_kv_spans(target, _KEY_VALUE_PREFIX_RE, url_spans, spans)
+
+
+def _redact_reason_once(text: str) -> str:
+    """Apply a single linear simultaneous-span redaction pass over a free-form audit reason."""
+    spans: list[tuple[int, int, str]] = []
+    token_spans: list[tuple[int, int]] = []
 
     for pattern in _KNOWN_TOKEN_RES:
         for match in pattern.finditer(text):
-            spans.append((match.start(), match.end(), "[REDACTED_TOKEN]"))
+            start, end = match.start(), match.end()
+            token_spans.append((start, end))
+            spans.append((start, end, "[REDACTED_TOKEN]"))
 
     for start, end in _iter_jwt_spans(text):
+        token_spans.append((start, end))
         spans.append((start, end, "[REDACTED_TOKEN]"))
+
+    _collect_contextual_spans(text, spans)
+
+    if token_spans:
+        token_spans.sort()
+        scan_parts: list[str] = []
+        pos = 0
+        for ts, te in token_spans:
+            if te <= pos:
+                continue
+            start = ts if ts > pos else pos
+            if start > pos:
+                scan_parts.append(text[pos:start])
+            scan_parts.append("]" * (te - start))
+            pos = te
+        if pos < len(text):
+            scan_parts.append(text[pos:])
+        _collect_contextual_spans("".join(scan_parts), spans)
 
     if not spans:
         return text

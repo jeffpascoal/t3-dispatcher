@@ -4425,33 +4425,46 @@ async def test_multiauth_http_mcp_six_tools_policy_and_audit(
             assert e["reason"] == "Provider is not allowed"
             assert "blocked_thread_prov" not in e["reason"]
 
-            # E2E proof: upstream T3ClientError with composite token:Bearer :SECRET123 is redacted in MCP error and audit.jsonl
+            # E2E proof: upstream T3ClientError with composite Bearer-KV and adjacent-token payloads is redacted in MCP error and audit.jsonl
             from t3_dispatcher.t3_client import T3ClientError
 
             orig_start_thread = fake_client.start_thread
+            upstream_error_payloads = (
+                "upstream rejected token:Bearer :SECRET123",
+                "upstream rejected secret= token= AKIA1234567890123456Bearer SECRET123",
+                "upstream rejected token= AKIA1234567890123456Bearer SECRET123",
+                "upstream rejected secret= token= SECRET123",
+                "upstream rejected AKIA1234567890123456Bearer SECRET123",
+            )
+            for err_payload in upstream_error_payloads:
 
-            async def _failing_start_thread(
-                project_id: str, message: str, **kwargs: Any
-            ) -> dict[str, Any]:
-                raise T3ClientError("upstream rejected token:Bearer :SECRET123")
+                async def _failing_start_thread(
+                    project_id: str,
+                    message: str,
+                    _err_payload: str = err_payload,
+                    **kwargs: Any,
+                ) -> dict[str, Any]:
+                    raise T3ClientError(_err_payload)
 
-            fake_client.start_thread = _failing_start_thread  # type: ignore[method-assign]
-            try:
-                code, is_err, _, body = await _mcp_http_tool_call(
-                    http,
-                    tokens["aquiles"],
-                    "t3_start_thread",
-                    {"project_id": "p-bruno-only", "message": "trigger upstream error"},
-                )
-            finally:
-                fake_client.start_thread = orig_start_thread  # type: ignore[method-assign]
-            assert code == 200 and is_err
-            assert "SECRET123" not in body
-            error_bodies.append(body)
-            e = _read_audit_entries(audit)[-1]
-            assert e["decision"] == "error"
-            assert e["project_id"] == "p-bruno-only"
-            assert "SECRET123" not in e["reason"]
+                fake_client.start_thread = _failing_start_thread  # type: ignore[method-assign]
+                try:
+                    code, is_err, _, body = await _mcp_http_tool_call(
+                        http,
+                        tokens["aquiles"],
+                        "t3_start_thread",
+                        {"project_id": "p-bruno-only", "message": "trigger upstream error"},
+                    )
+                finally:
+                    fake_client.start_thread = orig_start_thread  # type: ignore[method-assign]
+                assert code == 200 and is_err
+                assert "SECRET123" not in body
+                assert "AKIA1234567890123456" not in body
+                error_bodies.append(body)
+                e = _read_audit_entries(audit)[-1]
+                assert e["decision"] == "error"
+                assert e["project_id"] == "p-bruno-only"
+                assert "SECRET123" not in e["reason"]
+                assert "AKIA1234567890123456" not in e["reason"]
 
             # (a3) Unlisted Bearer (rogue-bot) -> deny in 6/6, 0 T3 calls, 0 idempotency writes, project_id/thread_id absent
             fake_client.calls.clear()
@@ -4552,6 +4565,7 @@ async def test_multiauth_http_mcp_six_tools_policy_and_audit(
             "blocked_prov",
             "p-unknown",
             "SECRET123",
+            "AKIA1234567890123456",
         ),
     )
 
