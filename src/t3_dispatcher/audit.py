@@ -46,7 +46,10 @@ _COOKIE_HEADER_RE = re.compile(
 _AUTHORIZATION_RE = re.compile(
     r"(?i)\b(authorization[ \t]*+:[ \t]*+)(?:[a-z][a-z0-9_-]*+[ \t]++)?[^\s,;\"']++"
 )
-_BEARER_RE = re.compile(r"(?i)\b(bearer[ \t]++)[^\s,;\"']++")
+_BEARER_RE = re.compile(r"(?i)\b(bearer(?![ \t]*+[:=])[ \t]++)[^\s,;\"']++")
+_JWT_RE = re.compile(
+    r"eyJ[A-Za-z0-9_-]{4,}+\.[A-Za-z0-9_-]{4,}+\.[A-Za-z0-9_-]*+"
+)
 _KNOWN_TOKEN_RES = (
     re.compile(r"github_pat_[A-Za-z0-9_]++"),
     re.compile(r"gh[pousr]_[A-Za-z0-9_]++"),
@@ -54,16 +57,17 @@ _KNOWN_TOKEN_RES = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}+"),
     re.compile(r"AIza[A-Za-z0-9_-]{16,}+"),
     re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+    _JWT_RE,
 )
 _KEY_VALUE_RE = re.compile(
-    r"(?i)\b(client_secret|api[_-]?key|token|secret|password)"
+    r"(?i)\b(client_secret|api[_-]?key|token|secret|password|bearer)"
     r"([ \t]*+[:=][ \t]*+)"
     r"(?:\"[^\"\r\n]*+\"?|'[^'\r\n]*+'?|[^\s,;&]++)"
 )
 _MAX_AUTH_SOURCE_LEN = 64
 _MAX_CLIENT_ID_LEN = 128
+_MAX_AUDIT_ID_LEN = 256
 _AUTH_SOURCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)
-_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
 _BEARER_KV_RE = re.compile(r"(?i)\bbearer[ \t]*+[:=]")
 
 
@@ -109,12 +113,16 @@ def contains_secret_pattern(value: str) -> bool:
     )
 
 
-def is_safe_logical_client_id(value: object) -> bool:
-    if not isinstance(value, str) or not value or len(value) > _MAX_CLIENT_ID_LEN:
+def _is_safe_audit_id(value: object, *, max_len: int = _MAX_AUDIT_ID_LEN) -> bool:
+    if not isinstance(value, str) or not value or len(value) > max_len:
         return False
     if _has_control_chars(value) or any(ch.isspace() for ch in value):
         return False
     return not contains_secret_pattern(value)
+
+
+def is_safe_logical_client_id(value: object) -> bool:
+    return _is_safe_audit_id(value, max_len=_MAX_CLIENT_ID_LEN)
 
 
 def _sanitize_auth_source(value: str) -> str:
@@ -282,9 +290,9 @@ class AuditLogger:
             entry["client_id"] = client_id
         if auth_source is not None:
             entry["auth_source"] = _sanitize_auth_source(auth_source)
-        if project_id is not None:
+        if project_id is not None and _is_safe_audit_id(project_id):
             entry["project_id"] = project_id
-        if thread_id is not None:
+        if thread_id is not None and _is_safe_audit_id(thread_id):
             entry["thread_id"] = thread_id
         if provider is not None:
             entry["provider"] = provider

@@ -90,6 +90,17 @@ def _audit_policy_reason(exc: PolicyError, message: str | None = None) -> str:
     return _redact_message_text(raw, message) if message is not None else raw
 
 
+def _sanitize_provider_policy_error(exc: PolicyError) -> PolicyError:
+    msg = str(exc)
+    if msg.startswith("Provider '") and msg.endswith("' is not allowed"):
+        return PolicyError("Provider is not allowed")
+    if msg.startswith("Provider '") and msg.endswith("' is not in the allowed list"):
+        return PolicyError("Provider is not in the allowed list")
+    if msg.startswith("`provider` '") and msg.endswith("' requires `model`"):
+        return PolicyError("`provider` requires `model`")
+    return exc
+
+
 @dataclass(frozen=True)
 class ResolvedIdentity:
     actor: str
@@ -479,7 +490,7 @@ def create_mcp_server(
             client_policy.assert_project_allowed(project_id)
         project = client.find_project_by_id(project_id, include_archived=True)
         if project is None:
-            raise PolicyError(f"Unknown projectId: {project_id}")
+            raise PolicyError("Unknown projectId")
         policy.assert_project_allowed(project.workspace_root, title=project.title)
         return project.to_dict()
 
@@ -725,7 +736,10 @@ def create_mcp_server(
             _validate_cli_token("project_id", project_id)
             _require_allowed_project(project_id, client_policy=client_policy)
             audit_project_id = project_id
-            provider, model = policy.resolve_provider(provider, model, options)
+            try:
+                provider, model = policy.resolve_provider(provider, model, options)
+            except PolicyError as exc:
+                raise _sanitize_provider_policy_error(exc) from None
             audit_provider, audit_model = provider, model
             policy.validate_message(message)
             _validate_start_thread_cli_args(
@@ -1054,8 +1068,10 @@ def create_mcp_server(
             expect_multiauth=is_multiauth,
         )
         audit_project_id: str | None = None
+        audit_thread_id: str | None = None
         try:
             client_policy = _authorize_identity(identity)
+            audit_thread_id = thread_id
             meta = await client.get_thread(thread_id, messages=0)
             thread = meta.get("thread") if isinstance(meta, dict) else None
             raw_project_id = thread.get("projectId") if isinstance(thread, dict) else None
@@ -1086,7 +1102,7 @@ def create_mcp_server(
                 client_id=identity.audit_client_id,
                 auth_source=identity.auth_source,
                 project_id=audit_project_id,
-                thread_id=thread_id,
+                thread_id=audit_thread_id,
                 decision="allow",
                 duration_ms=int((time.monotonic() - t0) * 1000),
             )
@@ -1099,7 +1115,7 @@ def create_mcp_server(
                 client_id=identity.audit_client_id,
                 auth_source=identity.auth_source,
                 project_id=audit_project_id,
-                thread_id=thread_id,
+                thread_id=audit_thread_id,
                 decision="deny",
                 reason=str(exc),
                 duration_ms=int((time.monotonic() - t0) * 1000),
@@ -1113,7 +1129,7 @@ def create_mcp_server(
                 client_id=identity.audit_client_id,
                 auth_source=identity.auth_source,
                 project_id=audit_project_id,
-                thread_id=thread_id,
+                thread_id=audit_thread_id,
                 decision="error",
                 reason=str(exc),
                 duration_ms=int((time.monotonic() - t0) * 1000),
@@ -1132,10 +1148,12 @@ def create_mcp_server(
             expect_multiauth=is_multiauth,
         )
         audit_project_id: str | None = None
+        audit_thread_id: str | None = None
         thread_provider: str | None = None
         audit.ensure_ready()
         try:
             client_policy = _authorize_identity(identity)
+            audit_thread_id = thread_id
             policy.validate_message(message)
             existing = await client.get_thread(thread_id, messages=0)
             thread = existing.get("thread") if isinstance(existing, dict) else None
@@ -1146,7 +1164,10 @@ def create_mcp_server(
             audit_project_id = project_id
             thread_provider = thread.get("providerInstanceId")
             thread_provider = str(thread_provider) if thread_provider else None
-            policy.validate_thread_provider(thread_provider)
+            try:
+                policy.validate_thread_provider(thread_provider)
+            except PolicyError as exc:
+                raise _sanitize_provider_policy_error(exc) from None
 
             result = await client.send_message(thread_id, message)
         except PolicyError as exc:
@@ -1157,7 +1178,7 @@ def create_mcp_server(
                 client_id=identity.audit_client_id,
                 auth_source=identity.auth_source,
                 project_id=audit_project_id,
-                thread_id=thread_id,
+                thread_id=audit_thread_id,
                 provider=thread_provider,
                 decision="deny",
                 reason=str(exc),
@@ -1173,7 +1194,7 @@ def create_mcp_server(
                 client_id=identity.audit_client_id,
                 auth_source=identity.auth_source,
                 project_id=audit_project_id,
-                thread_id=thread_id,
+                thread_id=audit_thread_id,
                 provider=thread_provider,
                 decision="error",
                 reason=str(exc),
@@ -1189,7 +1210,7 @@ def create_mcp_server(
             client_id=identity.audit_client_id,
             auth_source=identity.auth_source,
             project_id=audit_project_id,
-            thread_id=thread_id,
+            thread_id=audit_thread_id,
             provider=thread_provider,
             message=message,
             duration_ms=int((time.monotonic() - t0) * 1000),

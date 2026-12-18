@@ -739,3 +739,137 @@ def test_record_client_id_redaction_preserves_safe_ids_and_omits_unsafe_or_secre
             "ops team",
         ):
             assert secret not in text
+
+
+def test_redact_reason_parity_with_contains_secret_pattern_for_jwt_and_bearer_kv(
+    tmp_path: Path,
+) -> None:
+    from t3_dispatcher.audit import contains_secret_pattern
+    from t3_dispatcher.policy import PolicyError
+    from t3_dispatcher.server import _audit_policy_reason
+
+    samples = (
+        ("Bearer secret123", ("secret123",)),
+        ("Bearer:secret456", ("secret456",)),
+        ("Bearer=secret789", ("secret789",)),
+        ("Bearer : secret000", ("secret000",)),
+        ('Bearer: "my secret val"', ("my secret val",)),
+        ("ghp_1234567890abcdef", ("ghp_1234567890abcdef",)),
+        ("sk-ant-api03-abcdef123456", ("sk-ant-api03-abcdef123456",)),
+        (
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+            ("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxIn0"),
+        ),
+        (
+            "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.",
+            ("eyJhbGciOiJub25lIn0", "eyJzdWIiOiIxIn0"),
+        ),
+    )
+
+    # Degenerate Bearer KV forms continue to be rejected by contains_secret_pattern.
+    assert contains_secret_pattern("Bearer:") is True
+    assert contains_secret_pattern("Bearer:[REDACTED]") is True
+
+    logger_instance = AuditLogger(tmp_path / "state-parity")
+    all_forbidden: list[str] = []
+    for sample, forbidden in samples:
+        assert contains_secret_pattern(sample) is True
+        once = redact_reason(sample)
+        assert once != sample
+        assert redact_reason(once) == once
+        for secret in forbidden:
+            assert secret not in once
+            all_forbidden.append(secret)
+
+        reason = _audit_policy_reason(PolicyError(f"Denied detail: {sample}"))
+        entry = logger_instance.record(
+            tool="t3_start_thread",
+            actor="aquiles",
+            auth_method="bearer",
+            client_id="aquiles",
+            decision="deny",
+            reason=reason,
+            duration_ms=1,
+        )
+        assert redact_reason(entry["reason"]) == entry["reason"]
+        for secret in forbidden:
+            assert secret not in entry["reason"]
+
+    file_text = logger_instance.path.read_text(encoding="utf-8")
+    for secret in all_forbidden:
+        assert secret not in file_text
+
+
+def test_record_omits_unsafe_or_secret_thread_id_and_project_id(
+    tmp_path: Path,
+) -> None:
+    logger_instance = AuditLogger(tmp_path / "state-safe-ids")
+    unsafe_ids = (
+        "ghp_testfixtureonly",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+        "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.",
+        "Bearer:secret456",
+        "bad id",
+        "bad\nid",
+        "bad\x00id",
+        "x" * 257,
+    )
+
+    for bad_id in unsafe_ids:
+        entry = logger_instance.record(
+            tool="t3_get_thread",
+            actor="aquiles",
+            auth_method="bearer",
+            client_id="aquiles",
+            project_id=bad_id,
+            thread_id=bad_id,
+            decision="deny",
+            duration_ms=1,
+        )
+        assert "project_id" not in entry
+        assert "thread_id" not in entry
+
+    valid_pairs = (
+        ("p-bruno-only", "th-bruno"),
+        ("proj:creator-new", "a" * 256),
+    )
+    for pid, tid in valid_pairs:
+        entry = logger_instance.record(
+            tool="t3_get_thread",
+            actor="aquiles",
+            auth_method="bearer",
+            client_id="aquiles",
+            project_id=pid,
+            thread_id=tid,
+            decision="allow",
+            duration_ms=1,
+        )
+        assert entry["project_id"] == pid
+        assert entry["thread_id"] == tid
+
+    file_text = logger_instance.path.read_text(encoding="utf-8")
+    for secret in (
+        "ghp_testfixtureonly",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "eyJhbGciOiJub25lIn0",
+        "secret456",
+        "bad id",
+        "bad\\nid",
+        "bad\\u0000id",
+        "x" * 257,
+    ):
+        assert secret not in file_text
+
+    records = [
+        json.loads(line)
+        for line in file_text.splitlines()
+        if line.strip()
+    ]
+    assert len(records) == len(unsafe_ids) + len(valid_pairs)
+    for rec in records[: len(unsafe_ids)]:
+        assert "project_id" not in rec
+        assert "thread_id" not in rec
+    assert records[-2]["project_id"] == "p-bruno-only"
+    assert records[-2]["thread_id"] == "th-bruno"
+    assert records[-1]["project_id"] == "proj:creator-new"
+    assert records[-1]["thread_id"] == "a" * 256

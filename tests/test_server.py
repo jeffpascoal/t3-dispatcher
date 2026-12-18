@@ -4250,24 +4250,20 @@ def _build_multiauth_http_test_env(
 
 
 @pytest.mark.asyncio
-async def test_multiauth_http_mcp_six_tools_policy_and_audit(tmp_path: Path) -> None:
+async def test_multiauth_http_mcp_six_tools_policy_and_audit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Bloco A (a1-a4): pipeline HTTP/ASGI real /mcp com MultiAuth + ClientPolicy + Audit."""
     import httpx
-    from fastmcp.server.auth import MultiAuth
-    from starlette.middleware import Middleware
 
-    from t3_dispatcher.auth import RegistrationGateMiddleware
+    from t3_dispatcher.auth import GatedGitHubProvider
 
     settings, fake_client, audit, store, tokens, policies_file = _build_multiauth_http_test_env(
         tmp_path
     )
-    mcp = create_mcp_server(
-        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
-    )
-    assert isinstance(mcp.auth, MultiAuth)
-    assert mcp.auth.server is not None
 
-    async def fake_oauth_verify(tok: str) -> AccessToken | None:
+    async def fake_oauth_verify(_self: GatedGitHubProvider, tok: str) -> AccessToken | None:
         if tok == tokens["oauth_jeff"]:
             return AccessToken(
                 token=tok,
@@ -4278,12 +4274,9 @@ async def test_multiauth_http_mcp_six_tools_policy_and_audit(tmp_path: Path) -> 
             )
         return None
 
-    mcp.auth.server.verify_token = fake_oauth_verify
-    app = mcp.http_app(
-        path="/mcp",
-        middleware=[
-            Middleware(RegistrationGateMiddleware, allow_register=settings.allow_register)
-        ],
+    monkeypatch.setattr(GatedGitHubProvider, "verify_token", fake_oauth_verify)
+    app = create_http_app(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
     )
 
     error_bodies: list[str] = []
@@ -4377,7 +4370,7 @@ async def test_multiauth_http_mcp_six_tools_policy_and_audit(tmp_path: Path) -> 
                 assert e["auth_source"] == "static_bearer"
                 assert "project_id" not in e
 
-            # Denied provider in t3_start_thread omits provider/model on deny
+            # Denied provider in t3_start_thread omits provider/model on deny and never echoes provider
             code, is_err, _, body = await _mcp_http_tool_call(
                 http,
                 tokens["aquiles"],
@@ -4390,14 +4383,17 @@ async def test_multiauth_http_mcp_six_tools_policy_and_audit(tmp_path: Path) -> 
                 },
             )
             assert code == 200 and is_err
+            assert "blocked_prov" not in body
             error_bodies.append(body)
             e = _read_audit_entries(audit)[-1]
             assert e["decision"] == "deny"
             assert e["project_id"] == "p-bruno-only"
+            assert e["reason"] == "Provider is not allowed"
+            assert "blocked_prov" not in e["reason"]
             assert "provider" not in e
             assert "model" not in e
 
-            # (a3) Unlisted Bearer (rogue-bot) -> deny in 6/6, 0 T3 calls, 0 idempotency writes, project_id absent
+            # (a3) Unlisted Bearer (rogue-bot) -> deny in 6/6, 0 T3 calls, 0 idempotency writes, project_id/thread_id absent
             fake_client.calls.clear()
             for tool, args in (
                 ("t3_list_projects", {}),
@@ -4413,6 +4409,8 @@ async def test_multiauth_http_mcp_six_tools_policy_and_audit(tmp_path: Path) -> 
                 ),
                 ("t3_get_thread", {"thread_id": "th-bruno", "messages": 0}),
                 ("t3_send_message", {"thread_id": "th-bruno", "message": "rogue"}),
+                ("t3_get_thread", {"thread_id": "ghp_testfixtureonly", "messages": 0}),
+                ("t3_send_message", {"thread_id": "ghp_testfixtureonly", "message": "rogue"}),
             ):
                 code, is_err, _, body = await _mcp_http_tool_call(
                     http, tokens["rogue"], tool, args
@@ -4425,6 +4423,7 @@ async def test_multiauth_http_mcp_six_tools_policy_and_audit(tmp_path: Path) -> 
                 assert e["client_id"] == "rogue-bot"
                 assert e["auth_source"] == "static_bearer"
                 assert "project_id" not in e
+                assert "thread_id" not in e
                 assert "provider" not in e
                 assert "model" not in e
             assert fake_client.calls == []
@@ -4437,6 +4436,30 @@ async def test_multiauth_http_mcp_six_tools_policy_and_audit(tmp_path: Path) -> 
             assert code == 200 and not is_err
             listed_ids = sorted(p["projectId"] for p in _extract_mcp_structured(payload)["projects"])
             assert "p-bruno-only" in listed_ids and "p-other" in listed_ids
+            e = _read_audit_entries(audit)[-1]
+            assert e["tool"] == "t3_list_projects"
+            assert e["actor"] == "jeff"
+            assert e["auth_method"] == "github_oauth"
+            assert e["client_id"] == "42"
+            assert e["auth_source"] == "github_oauth"
+            assert e["decision"] == "allow"
+
+            for tool, args in (
+                ("t3_list_threads", {"project_id": "p-unknown"}),
+                ("t3_start_thread", {"project_id": "p-unknown", "message": "unk"}),
+            ):
+                code, is_err, _, body = await _mcp_http_tool_call(
+                    http, tokens["oauth_jeff"], tool, args
+                )
+                assert code == 200 and is_err
+                assert "p-unknown" not in body
+                error_bodies.append(body)
+                e_unk = _read_audit_entries(audit)[-1]
+                assert e_unk["decision"] == "deny"
+                assert e_unk["auth_source"] == "github_oauth"
+                assert "project_id" not in e_unk
+                assert e_unk["reason"] == "Unknown projectId"
+
             for tool, args in (
                 ("t3_create_project", {"path": "jeff-proj", "create_directory": False}),
                 ("t3_list_threads", {"project_id": "p-other"}),
@@ -4465,27 +4488,28 @@ async def test_multiauth_http_mcp_six_tools_policy_and_audit(tmp_path: Path) -> 
             str(policies_file),
             policies_file.name,
             "configured:",
+            "ghp_testfixtureonly",
+            "blocked_prov",
+            "p-unknown",
         ),
     )
 
 
 @pytest.mark.asyncio
-async def test_multiauth_http_mcp_claim_confusion_denied_fail_closed(tmp_path: Path) -> None:
+async def test_multiauth_http_mcp_claim_confusion_denied_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Bloco A (a5): claim confusion OAuth->Bearer via MultiAuth.verify_token real -> deny 6/6."""
     import httpx
-    from fastmcp.server.auth import MultiAuth
-    from starlette.middleware import Middleware
 
-    from t3_dispatcher.auth import RegistrationGateMiddleware
+    from t3_dispatcher.auth import GatedGitHubProvider
 
     settings, fake_client, audit, store, tokens, _ = _build_multiauth_http_test_env(tmp_path)
-    mcp = create_mcp_server(
-        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
-    )
-    assert isinstance(mcp.auth, MultiAuth)
-    assert mcp.auth.server is not None
 
-    async def fake_confused_oauth_verify(tok: str) -> AccessToken | None:
+    async def fake_confused_oauth_verify(
+        _self: GatedGitHubProvider, tok: str
+    ) -> AccessToken | None:
         if tok == tokens["oauth_confused"]:
             return AccessToken(
                 token=tok,
@@ -4496,12 +4520,9 @@ async def test_multiauth_http_mcp_claim_confusion_denied_fail_closed(tmp_path: P
             )
         return None
 
-    mcp.auth.server.verify_token = fake_confused_oauth_verify
-    app = mcp.http_app(
-        path="/mcp",
-        middleware=[
-            Middleware(RegistrationGateMiddleware, allow_register=settings.allow_register)
-        ],
+    monkeypatch.setattr(GatedGitHubProvider, "verify_token", fake_confused_oauth_verify)
+    app = create_http_app(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
     )
 
     async with app.router.lifespan_context(app):
@@ -4534,6 +4555,7 @@ async def test_multiauth_http_mcp_claim_confusion_denied_fail_closed(tmp_path: P
                 assert "client_id" not in e
                 assert e["auth_source"] == "github_oauth"
                 assert "project_id" not in e
+                assert "thread_id" not in e
                 assert e["reason"] == "Authentication source does not match claims: not authorized"
 
     assert fake_client.calls == []
@@ -4544,22 +4566,16 @@ async def test_multiauth_http_mcp_claim_confusion_denied_fail_closed(tmp_path: P
 @pytest.mark.asyncio
 async def test_multiauth_idempotency_http_mcp_isolation_and_single_provider_compat(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Bloco A (a6): isolamento OAuth(42) vs Bearer(42), replay proprio, conflito e single-provider compat (incl. 'ops team')."""
     import httpx
-    from fastmcp.server.auth import MultiAuth
-    from starlette.middleware import Middleware
 
-    from t3_dispatcher.auth import RegistrationGateMiddleware, hash_token
+    from t3_dispatcher.auth import GatedGitHubProvider, hash_token
 
     settings, fake_client, audit, store, tokens, _ = _build_multiauth_http_test_env(tmp_path)
-    mcp = create_mcp_server(
-        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
-    )
-    assert isinstance(mcp.auth, MultiAuth)
-    assert mcp.auth.server is not None
 
-    async def fake_oauth_verify(tok: str) -> AccessToken | None:
+    async def fake_oauth_verify(_self: GatedGitHubProvider, tok: str) -> AccessToken | None:
         if tok == tokens["oauth_42"]:
             return AccessToken(
                 token=tok,
@@ -4570,12 +4586,9 @@ async def test_multiauth_idempotency_http_mcp_isolation_and_single_provider_comp
             )
         return None
 
-    mcp.auth.server.verify_token = fake_oauth_verify
-    app = mcp.http_app(
-        path="/mcp",
-        middleware=[
-            Middleware(RegistrationGateMiddleware, allow_register=settings.allow_register)
-        ],
+    monkeypatch.setattr(GatedGitHubProvider, "verify_token", fake_oauth_verify)
+    app = create_http_app(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
     )
 
     idem_args = {
@@ -4626,6 +4639,23 @@ async def test_multiauth_idempotency_http_mcp_isolation_and_single_provider_comp
             )
             assert c5 == 200 and e5
             assert "different" in body5.lower() or "conflict" in body5.lower()
+
+    ma_completed_records = [
+        rec
+        for line in store.path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and (rec := json.loads(line)).get("status") == "completed"
+    ]
+    assert len(ma_completed_records) == 2
+    assert {rec["actor"] for rec in ma_completed_records} == {
+        build_idempotency_scope(
+            client_id='["github_oauth","42",null,"42"]',
+            actor="42",
+        ),
+        build_idempotency_scope(
+            client_id='["static_bearer","42",null,"42"]',
+            actor="42",
+        ),
+    }
 
     # Single-provider Bearer compatibility: no auth_source, scope_key identical to 3f1a602a,
     # including client_id with space ("ops team") preserving scope_changed == False
@@ -5150,12 +5180,13 @@ async def test_multiauth_handlers_forged_confusion_identity_error_audit(
                     assert "client_id" not in e
                     assert e.get("auth_source") == exp_source
                     assert "project_id" not in e
+                    assert "thread_id" not in e
                     assert "provider" not in e
                     assert "model" not in e
                     assert e["reason"] == exp_reason
                 assert fake_client.calls == []
 
-    # Also verify single-provider unknown auth_method fails closed even with client_policies=None
+    # Also verify single-provider unknown auth_method fails closed across all 6 tools even with client_policies=None
     sp_state = tmp_path / "sp-unknown-state"
     sp_settings = Settings.from_env(
         {
@@ -5176,17 +5207,34 @@ async def test_multiauth_handlers_forged_confusion_identity_error_audit(
         subject="aquiles",
         claims={"auth_method": "custom_jwt"},
     )
+    fake_client.calls.clear()
     async with Client(sp_mcp) as sp_client:
-        with pytest.raises(Exception, match=server_mod._ERR_AUTH_METHOD_UNSUPPORTED):
-            await sp_client.call_tool(
+        for sp_tool, sp_args in (
+            ("t3_list_projects", {}),
+            ("t3_create_project", {"path": "nope", "create_directory": False}),
+            ("t3_list_threads", {"project_id": "p-bruno-only"}),
+            (
                 "t3_start_thread",
-                {"project_id": "p-bruno-only", "message": "authorized"},
-            )
-    sp_entry = _read_audit_entries(sp_audit)[-1]
-    assert sp_entry["decision"] == "deny"
-    assert sp_entry["auth_method"] == "custom_jwt"
-    assert sp_entry["reason"] == server_mod._ERR_AUTH_METHOD_UNSUPPORTED
-    assert "project_id" not in sp_entry
+                {
+                    "project_id": "p-bruno-only",
+                    "message": "authorized",
+                    "idempotency_key": "k-custom-jwt",
+                },
+            ),
+            ("t3_get_thread", {"thread_id": "th-bruno", "messages": 0}),
+            ("t3_send_message", {"thread_id": "th-bruno", "message": "authorized"}),
+        ):
+            with pytest.raises(Exception, match=server_mod._ERR_AUTH_METHOD_UNSUPPORTED):
+                await sp_client.call_tool(sp_tool, sp_args)
+            sp_entry = _read_audit_entries(sp_audit)[-1]
+            assert sp_entry["tool"] == sp_tool
+            assert sp_entry["decision"] == "deny"
+            assert sp_entry["auth_method"] == "custom_jwt"
+            assert sp_entry["reason"] == server_mod._ERR_AUTH_METHOD_UNSUPPORTED
+            assert "project_id" not in sp_entry
+            assert "thread_id" not in sp_entry
+    assert fake_client.calls == []
+    assert not sp_store.path.exists()
 
     assert key_lock_spy.call_count == 0
     assert reserve_spy.call_count == 0

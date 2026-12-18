@@ -1596,20 +1596,20 @@ def test_redact_free_text_metadata_tokens_sanitizes_nested_title_containers_with
 @pytest.mark.asyncio
 async def test_multiauth_idempotency_scope_stable_across_public_url_and_isolated_cross_source(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Bloco RED (S5): vinculado a build_auth_provider(settings) + MultiAuth real + t3_start_thread."""
     import httpx
     from fastmcp.server.auth import AccessToken, MultiAuth
-    from starlette.middleware import Middleware
 
     from t3_dispatcher.audit import AuditLogger
     from t3_dispatcher.auth import (
-        RegistrationGateMiddleware,
+        GatedGitHubProvider,
         build_auth_provider,
         hash_token,
     )
     from t3_dispatcher.config import Settings
-    from t3_dispatcher.server import create_mcp_server
+    from t3_dispatcher.server import create_http_app
     from t3_dispatcher.t3_client import ProjectInfo
 
     allowed_dir = tmp_path / "allowed"
@@ -1676,7 +1676,7 @@ async def test_multiauth_idempotency_scope_stable_across_public_url_and_isolated
     assert isinstance(auth_a, MultiAuth)
     assert isinstance(auth_b, MultiAuth)
 
-    async def fake_oauth_verify(tok: str) -> AccessToken | None:
+    async def fake_oauth_verify(_self: GatedGitHubProvider, tok: str) -> AccessToken | None:
         if tok != tok_oauth_42:
             return None
         return AccessToken(
@@ -1687,10 +1687,9 @@ async def test_multiauth_idempotency_scope_stable_across_public_url_and_isolated
             claims={"sub": "42", "login": "42"},
         )
 
+    monkeypatch.setattr(GatedGitHubProvider, "verify_token", fake_oauth_verify)
     assert auth_a.server is not None
     assert auth_b.server is not None
-    auth_a.server.verify_token = fake_oauth_verify
-    auth_b.server.verify_token = fake_oauth_verify
 
     oauth_a = await auth_a.verify_token(tok_oauth_42)
     oauth_b = await auth_b.verify_token(tok_oauth_42)
@@ -1737,20 +1736,11 @@ async def test_multiauth_idempotency_scope_stable_across_public_url_and_isolated
     )
     audit = AuditLogger(state_http)
     store = IdempotencyStore(state_http)
-    mcp = create_mcp_server(
+    app = create_http_app(
         settings_http,
         t3_client=fake_client,  # type: ignore[arg-type]
         audit_logger=audit,
         idempotency_store=store,
-    )
-    assert isinstance(mcp.auth, MultiAuth)
-    assert mcp.auth.server is not None
-    mcp.auth.server.verify_token = fake_oauth_verify
-    app = mcp.http_app(
-        path="/mcp",
-        middleware=[
-            Middleware(RegistrationGateMiddleware, allow_register=settings_http.allow_register)
-        ],
     )
 
     async def _call_start(http: httpx.AsyncClient, token: str, key: str) -> tuple[int, dict[str, Any]]:
@@ -1821,6 +1811,25 @@ async def test_multiauth_idempotency_scope_stable_across_public_url_and_isolated
 
             assert tid_oa != tid_br
             assert len(fake_client.started) == 3
+
+    completed_shared_42 = [
+        rec
+        for line in store.path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+        and (rec := json.loads(line)).get("status") == "completed"
+        and rec.get("idempotency_key") == "shared-42-key"
+    ]
+    assert len(completed_shared_42) == 2
+    assert {rec["actor"] for rec in completed_shared_42} == {
+        build_idempotency_scope(
+            client_id='["github_oauth","42",null,"42"]',
+            actor="42",
+        ),
+        build_idempotency_scope(
+            client_id='["static_bearer","42",null,"42"]',
+            actor="42",
+        ),
+    }
 
 
 @pytest.mark.asyncio
