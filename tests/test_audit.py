@@ -6,6 +6,7 @@ import logging
 import multiprocessing
 import os
 import stat
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -873,3 +874,147 @@ def test_record_omits_unsafe_or_secret_thread_id_and_project_id(
     assert records[-2]["thread_id"] == "th-bruno"
     assert records[-1]["project_id"] == "proj:creator-new"
     assert records[-1]["thread_id"] == "a" * 256
+
+
+def test_redact_reason_composite_bearer_kv_and_identity_errors(tmp_path: Path) -> None:
+    from t3_dispatcher.audit import contains_secret_pattern
+    from t3_dispatcher.policy import PolicyError
+    from t3_dispatcher.server import _IDENTITY_POLICY_ERRORS, _audit_policy_reason
+
+    composite_samples = (
+        ("token:Bearer :SECRET123", ("SECRET123",)),
+        ("token:Bearer : SECRET123", ("SECRET123",)),
+        ("token:Bearer:SECRET123", ("SECRET123",)),
+        ("token:Bearer=SECRET123", ("SECRET123",)),
+        ("token:Bearer SECRET123", ("SECRET123",)),
+        ('token:Bearer: "my secret val"', ("my secret val",)),
+        ("secret=Bearer :SECRET123", ("SECRET123",)),
+        ("Authorization: Bearer :SECRET123", ("SECRET123",)),
+        ("Authorization: Bearer : SECRET123", ("SECRET123",)),
+        ('Authorization: Bearer: "my secret val"', ("my secret val",)),
+        ("Bearer : secret000", ("secret000",)),
+        ("Bearer:secret456", ("secret456",)),
+        ("Bearer=secret789", ("secret789",)),
+        ("Bearer secret123", ("secret123",)),
+        (
+            "AKIA1234567890123456bearer:secret999",
+            ("AKIA1234567890123456", "secret999"),
+        ),
+    )
+
+    logger_instance = AuditLogger(tmp_path / "state-composite-bearer")
+    all_forbidden: list[str] = []
+    for raw, forbidden in composite_samples:
+        assert contains_secret_pattern(raw) is True
+        once = redact_reason(raw)
+        assert once != raw
+        assert redact_reason(once) == once
+        for secret in forbidden:
+            assert secret not in once, f"leaked {secret!r} from {raw!r} -> {once!r}"
+            all_forbidden.append(secret)
+
+        entry = logger_instance.record(
+            tool="t3_start_thread",
+            actor="aquiles",
+            auth_method="bearer",
+            client_id="aquiles",
+            decision="error",
+            reason=f"upstream rejected {raw}",
+            duration_ms=1,
+        )
+        assert redact_reason(entry["reason"]) == entry["reason"]
+        for secret in forbidden:
+            assert secret not in entry["reason"]
+
+    file_text = logger_instance.path.read_text(encoding="utf-8")
+    for secret in all_forbidden:
+        assert secret not in file_text
+
+    assert len(_IDENTITY_POLICY_ERRORS) == 5
+    for err in sorted(_IDENTITY_POLICY_ERRORS):
+        assert _audit_policy_reason(PolicyError(err), message="authorized") == err
+        assert redact_reason(err) == err
+        entry = logger_instance.record(
+            tool="t3_start_thread",
+            actor="invalid-identity",
+            auth_method="invalid_multiauth",
+            decision="deny",
+            reason=_audit_policy_reason(PolicyError(err), message="authorized"),
+            message="authorized",
+            duration_ms=1,
+        )
+        assert entry["reason"] == err
+
+
+def test_linear_jwt_redaction_edge_cases_and_large_adversarial_inputs() -> None:
+    from t3_dispatcher.audit import contains_secret_pattern
+
+    jwt_1 = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig1"
+    jwt_2 = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIyIn0.sig2"
+    jwt_nosig = "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0."
+
+    positive_cases = (
+        ("c.eyJaaaa.eyJbbbb.sig", "c.[REDACTED_TOKEN]", ("eyJaaaa", "eyJbbbb")),
+        (
+            f"bot_{jwt_1}",
+            "bot_[REDACTED_TOKEN]",
+            ("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxIn0", "sig1"),
+        ),
+        (
+            jwt_nosig,
+            "[REDACTED_TOKEN]",
+            ("eyJhbGciOiJub25lIn0", "eyJzdWIiOiIxIn0"),
+        ),
+        (
+            f"{jwt_1}.extra",
+            "[REDACTED_TOKEN].extra",
+            ("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxIn0", "sig1"),
+        ),
+        (
+            "eyJeyJaaaa.eyJbbbb.sig",
+            "[REDACTED_TOKEN]",
+            ("eyJeyJaaaa", "eyJbbbb"),
+        ),
+        (
+            f"({jwt_1})",
+            "([REDACTED_TOKEN])",
+            ("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxIn0", "sig1"),
+        ),
+        (
+            f'"{jwt_1}"',
+            '"[REDACTED_TOKEN]"',
+            ("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxIn0", "sig1"),
+        ),
+        (
+            f"first={jwt_1} second={jwt_2}",
+            "first=[REDACTED_TOKEN] second=[REDACTED_TOKEN]",
+            ("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxIn0", "eyJzdWIiOiIyIn0", "sig1", "sig2"),
+        ),
+    )
+    for raw, expected, forbidden in positive_cases:
+        assert contains_secret_pattern(raw) is True
+        once = redact_reason(raw)
+        assert once == expected
+        assert redact_reason(once) == once
+        for secret in forbidden:
+            assert secret not in once
+
+    # Header shorter than 7 chars ("eyJ" + 3 chars) is not a JWT.
+    false_jwt = "eyJaaa.eyJbbbb.sig"
+    assert contains_secret_pattern(false_jwt) is False
+    assert redact_reason(false_jwt) == false_jwt
+
+    adversarial_inputs = (
+        "eyJaaaa" * 9_362,
+        "eyJ" * 21_845,
+        "eyJaaaa." + ("eyJaaaa" * 9_360),
+        "eyJaaa." * 9_360,
+    )
+    for adv in adversarial_inputs:
+        t0 = time.process_time()
+        redacted = redact_reason(adv)
+        detected = contains_secret_pattern(adv)
+        elapsed = time.process_time() - t0
+        assert redacted == adv
+        assert detected is False
+        assert elapsed < 0.5, f"Non-linear JWT scan took {elapsed:.3f}s for len={len(adv)}"

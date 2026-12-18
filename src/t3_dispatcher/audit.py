@@ -47,9 +47,11 @@ _AUTHORIZATION_RE = re.compile(
     r"(?i)\b(authorization[ \t]*+:[ \t]*+)(?:[a-z][a-z0-9_-]*+[ \t]++)?[^\s,;\"']++"
 )
 _BEARER_RE = re.compile(r"(?i)\b(bearer(?![ \t]*+[:=])[ \t]++)[^\s,;\"']++")
-_JWT_RE = re.compile(
-    r"eyJ[A-Za-z0-9_-]{4,}+\.[A-Za-z0-9_-]{4,}+\.[A-Za-z0-9_-]*+"
+_BEARER_KV_VAL_RE = re.compile(
+    r"(?i)\b(bearer[ \t]*+[:=][ \t]*+)"
+    r"(?:\"[^\"\r\n]*+\"?|'[^'\r\n]*+'?|[^\s,;&]++)"
 )
+_JWT_RUN_RE = re.compile(r"[A-Za-z0-9_.-]+")
 _KNOWN_TOKEN_RES = (
     re.compile(r"github_pat_[A-Za-z0-9_]++"),
     re.compile(r"gh[pousr]_[A-Za-z0-9_]++"),
@@ -57,10 +59,9 @@ _KNOWN_TOKEN_RES = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}+"),
     re.compile(r"AIza[A-Za-z0-9_-]{16,}+"),
     re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
-    _JWT_RE,
 )
 _KEY_VALUE_RE = re.compile(
-    r"(?i)\b(client_secret|api[_-]?key|token|secret|password|bearer)"
+    r"(?i)\b(client_secret|api[_-]?key|token|secret|password)"
     r"([ \t]*+[:=][ \t]*+)"
     r"(?:\"[^\"\r\n]*+\"?|'[^'\r\n]*+'?|[^\s,;&]++)"
 )
@@ -69,6 +70,52 @@ _MAX_CLIENT_ID_LEN = 128
 _MAX_AUDIT_ID_LEN = 256
 _AUTH_SOURCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)
 _BEARER_KV_RE = re.compile(r"(?i)\bbearer[ \t]*+[:=]")
+
+
+def _redact_jwt_in_run(match: re.Match[str]) -> str:
+    run = match.group(0)
+    if "eyJ" not in run or run.count(".") < 2:
+        return run
+    segs = run.split(".")
+    n = len(segs)
+    out: list[str] = []
+    changed = False
+    i = 0
+    while i < n:
+        if i + 2 < n and len(segs[i + 1]) >= 4:
+            seg = segs[i]
+            pos = seg.find("eyJ")
+            if pos != -1 and len(seg) - pos >= 7:
+                out.append(seg[:pos] + "[REDACTED_TOKEN]")
+                changed = True
+                i += 3
+                continue
+        out.append(segs[i])
+        i += 1
+    return ".".join(out) if changed else run
+
+
+def _redact_jwt(text: str) -> str:
+    if "eyJ" not in text or text.count(".") < 2:
+        return text
+    return _JWT_RUN_RE.sub(_redact_jwt_in_run, text)
+
+
+def _contains_jwt(text: str) -> bool:
+    if "eyJ" not in text or text.count(".") < 2:
+        return False
+    for match in _JWT_RUN_RE.finditer(text):
+        run = match.group(0)
+        if "eyJ" not in run or run.count(".") < 2:
+            continue
+        segs = run.split(".")
+        for i in range(len(segs) - 2):
+            if len(segs[i + 1]) >= 4:
+                seg = segs[i]
+                pos = seg.find("eyJ")
+                if pos != -1 and len(seg) - pos >= 7:
+                    return True
+    return False
 
 
 def message_digest(message: str | None) -> tuple[str | None, int | None]:
@@ -82,10 +129,13 @@ def _redact_reason_once(text: str) -> str:
     """Apply a single linear redaction pass over a free-form audit reason."""
     redacted = _COOKIE_HEADER_RE.sub(r"\1[REDACTED]", text)
     redacted = _URL_CREDENTIALS_RE.sub(r"\1[REDACTED]@", redacted)
-    redacted = _AUTHORIZATION_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _BEARER_RE.sub(r"\1[REDACTED]", redacted)
+    if ":" in redacted or "=" in redacted:
+        redacted = _BEARER_KV_VAL_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _AUTHORIZATION_RE.sub(r"\1[REDACTED]", redacted)
     for pattern in _KNOWN_TOKEN_RES:
         redacted = pattern.sub("[REDACTED_TOKEN]", redacted)
+    redacted = _redact_jwt(redacted)
     redacted = _KEY_VALUE_RE.sub(r"\1\2[REDACTED]", redacted)
     return redacted
 
@@ -108,7 +158,7 @@ def _has_control_chars(value: str) -> bool:
 def contains_secret_pattern(value: str) -> bool:
     return (
         redact_reason(value) != value
-        or _JWT_RE.search(value) is not None
+        or _contains_jwt(value)
         or _BEARER_KV_RE.search(value) is not None
     )
 

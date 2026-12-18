@@ -282,8 +282,9 @@ async def test_allowlist_fails_closed_on_provider(tmp_path: Path) -> None:
 
         sent = await client.call_tool("t3_send_message", {"thread_id": "th-team", "message": "go"})
         assert sent.data["queued"] is True
-        with pytest.raises(Exception, match="allowed list"):
+        with pytest.raises(Exception, match="allowed list") as exc_codex:
             await client.call_tool("t3_send_message", {"thread_id": "th-codex", "message": "go"})
+        assert "codex_personal" not in str(exc_codex.value)
         with pytest.raises(Exception, match="unknown"):
             await client.call_tool("t3_send_message", {"thread_id": "th-unknown", "message": "go"})
     assert fake_client.sent == [("th-team", "go")]
@@ -293,6 +294,9 @@ async def test_allowlist_fails_closed_on_provider(tmp_path: Path) -> None:
     assert start["provider"] == "claudeAgent_team"
     denied = [e for e in lines if e["tool"] == "t3_send_message" and e["decision"] == "deny"]
     assert {e.get("provider") for e in denied} == {"codex_personal", None}
+    denied_codex = next(e for e in denied if e.get("provider") == "codex_personal")
+    assert denied_codex["reason"] == "Provider is not in the allowed list"
+    assert "codex_personal" not in denied_codex["reason"]
 
 
 @pytest.mark.asyncio
@@ -4260,8 +4264,18 @@ async def test_multiauth_http_mcp_six_tools_policy_and_audit(
     from t3_dispatcher.auth import GatedGitHubProvider
 
     settings, fake_client, audit, store, tokens, policies_file = _build_multiauth_http_test_env(
-        tmp_path
+        tmp_path,
+        extra_env={"T3_DISPATCHER_DENY_PROVIDERS": "blocked_prov,blocked_thread_prov"},
     )
+    fake_client._threads["th-blocked-prov"] = {
+        "thread": {
+            "threadId": "th-blocked-prov",
+            "projectId": "p-bruno-only",
+            "providerInstanceId": "blocked_thread_prov",
+            "status": "idle",
+        },
+        "messages": [{"role": "assistant", "text": "blocked provider thread"}],
+    }
 
     async def fake_oauth_verify(_self: GatedGitHubProvider, tok: str) -> AccessToken | None:
         if tok == tokens["oauth_jeff"]:
@@ -4393,6 +4407,52 @@ async def test_multiauth_http_mcp_six_tools_policy_and_audit(
             assert "provider" not in e
             assert "model" not in e
 
+            # Denied thread provider in t3_send_message never echoes provider in error or audit reason
+            code, is_err, _, body = await _mcp_http_tool_call(
+                http,
+                tokens["aquiles"],
+                "t3_send_message",
+                {"thread_id": "th-blocked-prov", "message": "blocked thread follow up"},
+            )
+            assert code == 200 and is_err
+            assert "blocked_thread_prov" not in body
+            error_bodies.append(body)
+            e = _read_audit_entries(audit)[-1]
+            assert e["decision"] == "deny"
+            assert e["project_id"] == "p-bruno-only"
+            assert e["thread_id"] == "th-blocked-prov"
+            assert e["provider"] == "blocked_thread_prov"
+            assert e["reason"] == "Provider is not allowed"
+            assert "blocked_thread_prov" not in e["reason"]
+
+            # E2E proof: upstream T3ClientError with composite token:Bearer :SECRET123 is redacted in MCP error and audit.jsonl
+            from t3_dispatcher.t3_client import T3ClientError
+
+            orig_start_thread = fake_client.start_thread
+
+            async def _failing_start_thread(
+                project_id: str, message: str, **kwargs: Any
+            ) -> dict[str, Any]:
+                raise T3ClientError("upstream rejected token:Bearer :SECRET123")
+
+            fake_client.start_thread = _failing_start_thread  # type: ignore[method-assign]
+            try:
+                code, is_err, _, body = await _mcp_http_tool_call(
+                    http,
+                    tokens["aquiles"],
+                    "t3_start_thread",
+                    {"project_id": "p-bruno-only", "message": "trigger upstream error"},
+                )
+            finally:
+                fake_client.start_thread = orig_start_thread  # type: ignore[method-assign]
+            assert code == 200 and is_err
+            assert "SECRET123" not in body
+            error_bodies.append(body)
+            e = _read_audit_entries(audit)[-1]
+            assert e["decision"] == "error"
+            assert e["project_id"] == "p-bruno-only"
+            assert "SECRET123" not in e["reason"]
+
             # (a3) Unlisted Bearer (rogue-bot) -> deny in 6/6, 0 T3 calls, 0 idempotency writes, project_id/thread_id absent
             fake_client.calls.clear()
             for tool, args in (
@@ -4491,6 +4551,7 @@ async def test_multiauth_http_mcp_six_tools_policy_and_audit(
             "ghp_testfixtureonly",
             "blocked_prov",
             "p-unknown",
+            "SECRET123",
         ),
     )
 
