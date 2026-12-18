@@ -32,6 +32,7 @@ import logging
 import os
 import re
 import stat
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,10 +44,13 @@ _URL_CREDENTIALS_RE = re.compile(r"(://)[^\s/@]++@")
 _COOKIE_HEADER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie[ \t]*+[:=][ \t]*+)[^\r\n]++"
 )
-_AUTHORIZATION_RE = re.compile(
-    r"(?i)\b(authorization[ \t]*+:[ \t]*+)(?:[a-z][a-z0-9_-]*+[ \t]++)?[^\s,;\"']++"
-)
-_BEARER_RE = re.compile(r"(?i)\b(bearer[ \t]++)[^\s,;\"']++")
+_AUTH_PREFIX_RE = re.compile(r"(?i)\bauthorization[ \t]*+:[ \t]*+")
+_AUTH_VALUE_RE = re.compile(r"(?i)(?:[a-z][a-z0-9_-]*+[ \t]++)?[^\s,;\"']++")
+_AUTH_SCHEME_VALUE_RE = re.compile(r"(?i)[a-z][a-z0-9_-]*+[ \t]++[^\s,;\"']++")
+_BEARER_PREFIX_RE = re.compile(r"(?i)\bbearer(?![ \t]*+[:=])[ \t]++")
+_BEARER_VALUE_RE = re.compile(r"[^\s,;\"']++")
+_BEARER_KV_PREFIX_RE = re.compile(r"(?i)\bbearer[ \t]*+[:=][ \t]*+")
+_JWT_RUN_RE = re.compile(r"[A-Za-z0-9_.-]+")
 _KNOWN_TOKEN_RES = (
     re.compile(r"github_pat_[A-Za-z0-9_]++"),
     re.compile(r"gh[pousr]_[A-Za-z0-9_]++"),
@@ -55,11 +59,121 @@ _KNOWN_TOKEN_RES = (
     re.compile(r"AIza[A-Za-z0-9_-]{16,}+"),
     re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
 )
-_KEY_VALUE_RE = re.compile(
-    r"(?i)\b(client_secret|api[_-]?key|token|secret|password)"
-    r"([ \t]*+[:=][ \t]*+)"
-    r"(?:\"[^\"\r\n]*+\"?|'[^'\r\n]*+'?|[^\s,;&]++)"
+_KEY_VALUE_PREFIX_RE = re.compile(
+    r"(?i)\b(?:client_secret|api[_-]?key|token|secret|password)[ \t]*+[:=][ \t]*+"
 )
+_KV_DQUOTE_VAL_RE = re.compile(r'"[^"\r\n]*+"?')
+_KV_SQUOTE_VAL_RE = re.compile(r"'[^'\r\n]*+'?")
+_KV_UNQUOTED_VAL_RE = re.compile(r"[^\s,;&]++")
+_MAX_AUTH_SOURCE_LEN = 64
+_MAX_CLIENT_ID_LEN = 128
+_MAX_AUDIT_ID_LEN = 256
+_AUTH_SOURCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)
+_BEARER_KV_RE = re.compile(r"(?i)\bbearer[ \t]*+[:=]")
+
+
+def _iter_jwt_spans(text: str) -> Iterator[tuple[int, int]]:
+    if "eyJ" not in text or text.count(".") < 2:
+        return
+    for match in _JWT_RUN_RE.finditer(text):
+        run = match.group(0)
+        if "eyJ" not in run or run.count(".") < 2:
+            continue
+        segs = run.split(".")
+        n = len(segs)
+        offset = match.start()
+        i = 0
+        while i < n:
+            if i + 2 < n and len(segs[i + 1]) >= 4:
+                seg = segs[i]
+                pos = seg.find("eyJ")
+                if pos != -1 and len(seg) - pos >= 7:
+                    seg_end = (
+                        offset
+                        + len(seg)
+                        + 1
+                        + len(segs[i + 1])
+                        + 1
+                        + len(segs[i + 2])
+                    )
+                    yield offset + pos, seg_end
+                    offset = seg_end + 1
+                    i += 3
+                    continue
+            offset += len(segs[i]) + 1
+            i += 1
+
+
+def _contains_jwt(text: str) -> bool:
+    return next(_iter_jwt_spans(text), None) is not None
+
+
+def _in_url_userinfo(
+    m_start: int, url_spans: list[tuple[int, int]], u_idx: int
+) -> tuple[bool, int]:
+    while u_idx < len(url_spans) and url_spans[u_idx][1] <= m_start:
+        u_idx += 1
+    if u_idx < len(url_spans) and url_spans[u_idx][0] <= m_start < url_spans[u_idx][1]:
+        return True, u_idx
+    return False, u_idx
+
+
+def _append_kv_spans(
+    text: str,
+    prefix_re: re.Pattern[str],
+    url_spans: list[tuple[int, int]],
+    spans: list[tuple[int, int, str]],
+) -> None:
+    u_idx = 0
+    cur_unquoted_end = 0
+    text_len = len(text)
+    for pm in prefix_re.finditer(text):
+        val_start = pm.end()
+        if val_start >= text_len:
+            continue
+        ch = text[val_start]
+        if ch == '"':
+            vm = _KV_DQUOTE_VAL_RE.match(text, val_start)
+            if vm is not None:
+                spans.append((vm.start(), vm.end(), "[REDACTED]"))
+            continue
+        if ch == "'":
+            vm = _KV_SQUOTE_VAL_RE.match(text, val_start)
+            if vm is not None:
+                spans.append((vm.start(), vm.end(), "[REDACTED]"))
+            continue
+        in_url, u_idx = _in_url_userinfo(pm.start(), url_spans, u_idx)
+        if in_url or val_start < cur_unquoted_end:
+            continue
+        vm = _KV_UNQUOTED_VAL_RE.match(text, val_start)
+        if vm is not None:
+            spans.append((vm.start(), vm.end(), "[REDACTED]"))
+            cur_unquoted_end = vm.end()
+
+
+def _append_auth_spans(
+    text: str,
+    url_spans: list[tuple[int, int]],
+    spans: list[tuple[int, int, str]],
+) -> None:
+    u_idx = 0
+    cur_unquoted_end = 0
+    text_len = len(text)
+    for pm in _AUTH_PREFIX_RE.finditer(text):
+        val_start = pm.end()
+        if val_start >= text_len:
+            continue
+        in_url, u_idx = _in_url_userinfo(pm.start(), url_spans, u_idx)
+        if in_url:
+            continue
+        if val_start < cur_unquoted_end:
+            vm = _AUTH_SCHEME_VALUE_RE.match(text, val_start)
+        else:
+            vm = _AUTH_VALUE_RE.match(text, val_start)
+        if vm is not None:
+            spans.append((vm.start(), vm.end(), "[REDACTED]"))
+            if vm.end() > cur_unquoted_end:
+                cur_unquoted_end = vm.end()
 
 
 def message_digest(message: str | None) -> tuple[str | None, int | None]:
@@ -69,16 +183,95 @@ def message_digest(message: str | None) -> tuple[str | None, int | None]:
     return hashlib.sha256(raw).hexdigest(), len(raw)
 
 
+def _collect_contextual_spans(
+    target: str, spans: list[tuple[int, int, str]]
+) -> None:
+    url_spans: list[tuple[int, int]] = []
+
+    if ":" in target or "=" in target:
+        for match in _COOKIE_HEADER_RE.finditer(target):
+            spans.append((match.end(1), match.end(0), "[REDACTED]"))
+
+    if "://" in target and "@" in target:
+        for match in _URL_CREDENTIALS_RE.finditer(target):
+            start = match.end(1)
+            end = match.end(0) - 1
+            url_spans.append((start, end))
+            spans.append((start, end, "[REDACTED]"))
+
+    if ":" in target:
+        _append_auth_spans(target, url_spans, spans)
+
+    for pm in _BEARER_PREFIX_RE.finditer(target):
+        vm = _BEARER_VALUE_RE.match(target, pm.end())
+        if vm is not None:
+            spans.append((vm.start(), vm.end(), "[REDACTED]"))
+
+    if ":" in target or "=" in target:
+        _append_kv_spans(target, _BEARER_KV_PREFIX_RE, url_spans, spans)
+        _append_kv_spans(target, _KEY_VALUE_PREFIX_RE, url_spans, spans)
+
+
 def _redact_reason_once(text: str) -> str:
-    """Apply a single linear redaction pass over a free-form audit reason."""
-    redacted = _COOKIE_HEADER_RE.sub(r"\1[REDACTED]", text)
-    redacted = _URL_CREDENTIALS_RE.sub(r"\1[REDACTED]@", redacted)
-    redacted = _AUTHORIZATION_RE.sub(r"\1[REDACTED]", redacted)
-    redacted = _BEARER_RE.sub(r"\1[REDACTED]", redacted)
+    """Apply a single linear simultaneous-span redaction pass over a free-form audit reason."""
+    spans: list[tuple[int, int, str]] = []
+    token_spans: list[tuple[int, int]] = []
+
     for pattern in _KNOWN_TOKEN_RES:
-        redacted = pattern.sub("[REDACTED_TOKEN]", redacted)
-    redacted = _KEY_VALUE_RE.sub(r"\1\2[REDACTED]", redacted)
-    return redacted
+        for match in pattern.finditer(text):
+            start, end = match.start(), match.end()
+            token_spans.append((start, end))
+            spans.append((start, end, "[REDACTED_TOKEN]"))
+
+    for start, end in _iter_jwt_spans(text):
+        token_spans.append((start, end))
+        spans.append((start, end, "[REDACTED_TOKEN]"))
+
+    _collect_contextual_spans(text, spans)
+
+    if token_spans:
+        token_spans.sort()
+        scan_parts: list[str] = []
+        pos = 0
+        for ts, te in token_spans:
+            if te <= pos:
+                continue
+            start = ts if ts > pos else pos
+            if start > pos:
+                scan_parts.append(text[pos:start])
+            scan_parts.append("]" * (te - start))
+            pos = te
+        if pos < len(text):
+            scan_parts.append(text[pos:])
+        _collect_contextual_spans("".join(scan_parts), spans)
+
+    if not spans:
+        return text
+
+    spans.sort(key=lambda item: (item[0], -item[1]))
+    merged: list[tuple[int, int, str]] = []
+    cur_start, cur_end, cur_repl = spans[0]
+    for start, end, repl in spans[1:]:
+        if start < cur_end:
+            if end > cur_end:
+                cur_end = end
+            if repl == "[REDACTED]":
+                cur_repl = "[REDACTED]"
+        else:
+            merged.append((cur_start, cur_end, cur_repl))
+            cur_start, cur_end, cur_repl = start, end, repl
+    merged.append((cur_start, cur_end, cur_repl))
+
+    parts: list[str] = []
+    pos = 0
+    for start, end, repl in merged:
+        if start > pos:
+            parts.append(text[pos:start])
+        parts.append(repl)
+        pos = end
+    if pos < len(text):
+        parts.append(text[pos:])
+    return "".join(parts)
 
 
 def redact_reason(text: str) -> str:
@@ -90,6 +283,45 @@ def redact_reason(text: str) -> str:
             return cur
         cur = nxt
     return "[REDACTED]"
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def contains_secret_pattern(value: str) -> bool:
+    return (
+        redact_reason(value) != value
+        or _contains_jwt(value)
+        or _BEARER_KV_RE.search(value) is not None
+    )
+
+
+def _is_safe_audit_id(value: object, *, max_len: int = _MAX_AUDIT_ID_LEN) -> bool:
+    if not isinstance(value, str) or not value or len(value) > max_len:
+        return False
+    if _has_control_chars(value) or any(ch.isspace() for ch in value):
+        return False
+    return not contains_secret_pattern(value)
+
+
+def is_safe_logical_client_id(value: object) -> bool:
+    return _is_safe_audit_id(value, max_len=_MAX_CLIENT_ID_LEN)
+
+
+def _sanitize_auth_source(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("auth_source must be a string or None")
+    if (
+        not value
+        or _has_control_chars(value)
+        or len(value) > _MAX_AUTH_SOURCE_LEN
+        or _AUTH_SOURCE_RE.fullmatch(value) is None
+    ):
+        raise ValueError("auth_source must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    if contains_secret_pattern(value):
+        raise ValueError("auth_source must not contain credentials or tokens")
+    return value
 
 
 class AuditPostExecutionError(RuntimeError):
@@ -221,6 +453,7 @@ class AuditLogger:
         decision: str,
         duration_ms: int,
         client_id: str | None = None,
+        auth_source: str | None = None,
         project_id: str | None = None,
         thread_id: str | None = None,
         provider: str | None = None,
@@ -237,11 +470,13 @@ class AuditLogger:
             "decision": decision,
             "duration_ms": duration_ms,
         }
-        if client_id is not None:
+        if client_id is not None and is_safe_logical_client_id(client_id):
             entry["client_id"] = client_id
-        if project_id is not None:
+        if auth_source is not None:
+            entry["auth_source"] = _sanitize_auth_source(auth_source)
+        if project_id is not None and _is_safe_audit_id(project_id):
             entry["project_id"] = project_id
-        if thread_id is not None:
+        if thread_id is not None and _is_safe_audit_id(thread_id):
             entry["thread_id"] = thread_id
         if provider is not None:
             entry["provider"] = provider

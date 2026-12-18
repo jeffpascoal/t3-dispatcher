@@ -267,3 +267,104 @@ def test_settings_default_provider_validation(tmp_path: Path) -> None:
         {**base, "T3_DISPATCHER_DEFAULT_PROVIDER": "Team", "T3_DISPATCHER_DEFAULT_MODEL": "opus"}
     )
     assert (ok.default_provider, ok.default_model) == ("Team", "opus")
+
+
+@pytest.mark.asyncio
+async def test_multiauth_source_ids_stable_across_public_url_and_preserves_metadata_and_gate(
+    tmp_path: Path,
+) -> None:
+    from fastmcp.server.auth import MultiAuth
+
+    import t3_dispatcher.auth as auth_mod
+
+    assert auth_mod.GITHUB_OAUTH_SOURCE_ID == "github_oauth"
+    assert auth_mod.STATIC_BEARER_SOURCE_ID == "static_bearer"
+
+    tokens_file = tmp_path / "tokens.sha256"
+    raw_token = "tok_multiauth_s1_ops_bot_999"
+    tokens_file.write_text(f"ops-bot:{hash_token(raw_token)}\n", encoding="utf-8")
+    os.chmod(tokens_file, 0o600)
+
+    base_env = {
+        "T3_DISPATCHER_ALLOWED_ROOT": str(tmp_path),
+        "T3_DISPATCHER_GITHUB_CLIENT_ID": "test-client-id",
+        "T3_DISPATCHER_GITHUB_CLIENT_SECRET": "test-client-secret",
+        "T3_DISPATCHER_ALLOWED_GITHUB_USERS": "alice",
+        "T3_DISPATCHER_ALLOW_REGISTER": "false",
+        "T3_DISPATCHER_BEARER_TOKENS_FILE": str(tokens_file),
+    }
+
+    settings_a = Settings.from_env(
+        {
+            **base_env,
+            "T3_DISPATCHER_STATE_DIR": str(tmp_path / "state-a"),
+            "T3_DISPATCHER_PUBLIC_URL": "https://a.example.ts.net",
+        }
+    )
+    settings_b = Settings.from_env(
+        {
+            **base_env,
+            "T3_DISPATCHER_STATE_DIR": str(tmp_path / "state-b"),
+            "T3_DISPATCHER_PUBLIC_URL": "https://b.example.ts.net",
+        }
+    )
+
+    auth_a = auth_mod.build_auth_provider(settings_a)
+    auth_b = auth_mod.build_auth_provider(settings_b)
+    assert isinstance(auth_a, MultiAuth)
+    assert isinstance(auth_b, MultiAuth)
+
+    bearer_tok_a = await auth_a.verify_token(raw_token)
+    bearer_tok_b = await auth_b.verify_token(raw_token)
+    assert bearer_tok_a is not None
+    assert bearer_tok_b is not None
+    assert bearer_tok_a.client_id == '["static_bearer","ops-bot",null,"ops-bot"]'
+    assert bearer_tok_a.original_client_id == "ops-bot"
+    assert bearer_tok_b.client_id == bearer_tok_a.client_id
+    assert bearer_tok_b.original_client_id == "ops-bot"
+
+    async def fake_oauth_verify(tok: str) -> AccessToken | None:
+        if tok != "tok_oauth_s1_42":
+            return None
+        return AccessToken(
+            token=tok,
+            client_id="42",
+            scopes=["user"],
+            subject="42",
+            claims={"sub": "42", "login": "alice"},
+        )
+
+    assert auth_a.server is not None
+    assert auth_b.server is not None
+    auth_a.server.verify_token = fake_oauth_verify
+    auth_b.server.verify_token = fake_oauth_verify
+
+    oauth_tok_a = await auth_a.verify_token("tok_oauth_s1_42")
+    oauth_tok_b = await auth_b.verify_token("tok_oauth_s1_42")
+    assert oauth_tok_a is not None
+    assert oauth_tok_b is not None
+    assert oauth_tok_a.client_id == '["github_oauth","42",null,"42"]'
+    assert oauth_tok_a.original_client_id == "42"
+    assert oauth_tok_b.client_id == oauth_tok_a.client_id
+
+    app = create_http_app(settings_a)
+    transport = httpx.ASGITransport(app=app)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            as_meta = await http.get("/.well-known/oauth-authorization-server")
+            assert as_meta.status_code == 200
+            assert as_meta.json()["issuer"] == "https://a.example.ts.net/"
+
+            prm = await http.get("/.well-known/oauth-protected-resource/mcp")
+            assert prm.status_code == 200
+            assert prm.json()["resource"] == "https://a.example.ts.net/mcp"
+
+            reg_closed = await http.post(
+                "/register",
+                json={
+                    "client_name": "test-client",
+                    "redirect_uris": ["https://client.example/callback"],
+                },
+            )
+            assert reg_closed.status_code == 403
+            assert reg_closed.json()["error"] == "registration_closed"

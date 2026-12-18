@@ -282,8 +282,9 @@ async def test_allowlist_fails_closed_on_provider(tmp_path: Path) -> None:
 
         sent = await client.call_tool("t3_send_message", {"thread_id": "th-team", "message": "go"})
         assert sent.data["queued"] is True
-        with pytest.raises(Exception, match="allowed list"):
+        with pytest.raises(Exception, match="allowed list") as exc_codex:
             await client.call_tool("t3_send_message", {"thread_id": "th-codex", "message": "go"})
+        assert "codex_personal" not in str(exc_codex.value)
         with pytest.raises(Exception, match="unknown"):
             await client.call_tool("t3_send_message", {"thread_id": "th-unknown", "message": "go"})
     assert fake_client.sent == [("th-team", "go")]
@@ -293,6 +294,9 @@ async def test_allowlist_fails_closed_on_provider(tmp_path: Path) -> None:
     assert start["provider"] == "claudeAgent_team"
     denied = [e for e in lines if e["tool"] == "t3_send_message" and e["decision"] == "deny"]
     assert {e.get("provider") for e in denied} == {"codex_personal", None}
+    denied_codex = next(e for e in denied if e.get("provider") == "codex_personal")
+    assert denied_codex["reason"] == "Provider is not in the allowed list"
+    assert "codex_personal" not in denied_codex["reason"]
 
 
 @pytest.mark.asyncio
@@ -4059,3 +4063,1257 @@ async def test_client_policy_get_thread_revalidates_on_second_read_drift(
         ("t3_get_thread", "aquiles", "deny"),
         ("t3_get_thread", "aquiles", "deny"),
     ]
+
+
+# ---------------------------------------------------------------------------
+# MultiAuth identity separation tests (Seams S2-S6: Blocks A, B, C)
+# ---------------------------------------------------------------------------
+
+
+def _parse_mcp_http_payload(body: str) -> dict[str, Any]:
+    last: dict[str, Any] = {}
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("data:"):
+            stripped = stripped[5:].strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                last = parsed
+    return last
+
+
+async def _mcp_http_tool_call(
+    http: Any,
+    token: str,
+    tool: str,
+    arguments: dict[str, Any],
+) -> tuple[int, bool, dict[str, Any], str]:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json, text/event-stream",
+    }
+    init = await http.post(
+        "/mcp",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "pytest-multiauth", "version": "1.0"},
+            },
+        },
+    )
+    if init.status_code != 200:
+        return init.status_code, True, {}, init.text
+    sid = init.headers.get("mcp-session-id")
+    if sid:
+        headers["mcp-session-id"] = sid
+    res = await http.post(
+        "/mcp",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        },
+    )
+    payload = _parse_mcp_http_payload(res.text)
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    is_err = (
+        res.status_code != 200
+        or bool(result.get("isError"))
+        or "error" in payload
+    )
+    return res.status_code, is_err, payload, res.text
+
+
+def _extract_mcp_structured(payload: dict[str, Any]) -> dict[str, Any]:
+    result = payload.get("result")
+    if isinstance(result, dict):
+        sc = result.get("structuredContent")
+        if isinstance(sc, dict):
+            return sc
+        for item in result.get("content") or []:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                try:
+                    inner = json.loads(item["text"])
+                except ValueError:
+                    continue
+                if isinstance(inner, dict):
+                    return inner
+    return {}
+
+
+def _build_multiauth_http_test_env(
+    tmp_path: Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[Settings, FakeT3Client, AuditLogger, IdempotencyStore, dict[str, str], Path]:
+    from t3_dispatcher.auth import hash_token
+
+    allowed_root = tmp_path / "allowed"
+    bruno_dir = allowed_root / "bruno-app"
+    bruno_dir.mkdir(parents=True)
+    other_dir = allowed_root / "other-app"
+    other_dir.mkdir(parents=True)
+    corp_dir = allowed_root / "corp-secret"
+    corp_dir.mkdir(parents=True)
+    outside_dir = tmp_path / "outside-app"
+    outside_dir.mkdir(parents=True)
+
+    tokens = {
+        "aquiles": "tok_ma_aquiles_secret_101",
+        "creator": "tok_ma_creator_secret_202",
+        "rogue": "tok_ma_rogue_secret_303",
+        "bearer42": "tok_ma_bearer42_secret_404",
+        "oauth_jeff": "tok_ma_oauth_jeff_secret_505",
+        "oauth_42": "tok_ma_oauth_42_secret_606",
+        "oauth_confused": "tok_ma_oauth_confused_secret_707",
+    }
+    tokens_file = tmp_path / "tokens.sha256"
+    tokens_file.write_text(
+        f"aquiles:{hash_token(tokens['aquiles'])}\n"
+        f"creator-bot:{hash_token(tokens['creator'])}\n"
+        f"rogue-bot:{hash_token(tokens['rogue'])}\n"
+        f"42:{hash_token(tokens['bearer42'])}\n",
+        encoding="utf-8",
+    )
+    os.chmod(tokens_file, 0o600)
+
+    policies_file = tmp_path / "multiauth-secret-policies.json"
+    policies_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "clients": {
+                    "aquiles": {
+                        "allowed_project_ids": ["p-bruno-only", "p-corp", "p-outside"],
+                        "allow_create_project": False,
+                    },
+                    "creator-bot": {
+                        "allowed_project_ids": ["p-bruno-only"],
+                        "allow_create_project": True,
+                    },
+                    "42": {
+                        "allowed_project_ids": ["p-bruno-only"],
+                        "allow_create_project": False,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(policies_file, 0o600)
+
+    state_dir = tmp_path / "state"
+    env: dict[str, str] = {
+        "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+        "T3_DISPATCHER_STATE_DIR": str(state_dir),
+        "T3_DISPATCHER_PUBLIC_URL": "https://dispatcher.example.ts.net",
+        "T3_DISPATCHER_GITHUB_CLIENT_ID": "gh-test-cid",
+        "T3_DISPATCHER_GITHUB_CLIENT_SECRET": "gh-test-super-secret",
+        "T3_DISPATCHER_ALLOWED_GITHUB_USERS": "jeff,42",
+        "T3_DISPATCHER_ALLOW_REGISTER": "false",
+        "T3_DISPATCHER_DENY_PATTERNS": "corp",
+        "T3_DISPATCHER_DENY_PROVIDERS": "blocked_prov",
+        "T3_DISPATCHER_BEARER_TOKENS_FILE": str(tokens_file),
+        "T3_DISPATCHER_CLIENT_POLICIES_FILE": str(policies_file),
+    }
+    if extra_env:
+        env.update(extra_env)
+    settings = Settings.from_env(env)
+    fake_client = FakeT3Client(
+        projects=[
+            ProjectInfo("p-bruno-only", "Bruno App", str(bruno_dir)),
+            ProjectInfo("p-other", "Other App", str(other_dir)),
+            ProjectInfo("p-corp", "Corp Secret", str(corp_dir)),
+            ProjectInfo("p-outside", "Outside App", str(outside_dir)),
+        ],
+        threads={
+            "th-bruno": {
+                "thread": {"threadId": "th-bruno", "projectId": "p-bruno-only", "status": "idle"},
+                "messages": [{"role": "assistant", "text": "bruno ok"}],
+            },
+            "th-other": {
+                "thread": {"threadId": "th-other", "projectId": "p-other", "status": "idle"},
+                "messages": [{"role": "assistant", "text": "other secret"}],
+            },
+        },
+    )
+    audit = AuditLogger(state_dir)
+    store = IdempotencyStore(state_dir)
+    return settings, fake_client, audit, store, tokens, policies_file
+
+
+@pytest.mark.asyncio
+async def test_multiauth_http_mcp_six_tools_policy_and_audit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bloco A (a1-a4): pipeline HTTP/ASGI real /mcp com MultiAuth + ClientPolicy + Audit."""
+    import httpx
+
+    from t3_dispatcher.auth import GatedGitHubProvider
+
+    settings, fake_client, audit, store, tokens, policies_file = _build_multiauth_http_test_env(
+        tmp_path,
+        extra_env={"T3_DISPATCHER_DENY_PROVIDERS": "blocked_prov,blocked_thread_prov"},
+    )
+    fake_client._threads["th-blocked-prov"] = {
+        "thread": {
+            "threadId": "th-blocked-prov",
+            "projectId": "p-bruno-only",
+            "providerInstanceId": "blocked_thread_prov",
+            "status": "idle",
+        },
+        "messages": [{"role": "assistant", "text": "blocked provider thread"}],
+    }
+
+    async def fake_oauth_verify(_self: GatedGitHubProvider, tok: str) -> AccessToken | None:
+        if tok == tokens["oauth_jeff"]:
+            return AccessToken(
+                token=tok,
+                client_id="42",
+                scopes=["user"],
+                subject="42",
+                claims={"sub": "42", "login": "jeff"},
+            )
+        return None
+
+    monkeypatch.setattr(GatedGitHubProvider, "verify_token", fake_oauth_verify)
+    app = create_http_app(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+
+    error_bodies: list[str] = []
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            # (a1) Unauthenticated request to /mcp -> HTTP 401 before handler
+            unauth = await http.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            )
+            assert unauth.status_code == 401
+            assert fake_client.calls == []
+            assert not audit.path.exists()
+
+            # (a2) Listed Bearer clients (aquiles & creator-bot) obey ScopePolicy ∩ ClientPolicy (6/6)
+            code, is_err, payload, _ = await _mcp_http_tool_call(
+                http, tokens["aquiles"], "t3_list_projects", {}
+            )
+            assert code == 200 and not is_err
+            assert [p["projectId"] for p in _extract_mcp_structured(payload)["projects"]] == [
+                "p-bruno-only"
+            ]
+            e = _read_audit_entries(audit)[-1]
+            assert e["client_id"] == "aquiles"
+            assert e["auth_source"] == "static_bearer"
+            assert e["auth_method"] == "bearer"
+            assert e["decision"] == "allow"
+
+            # aquiles cannot create_project
+            code, is_err, _, body = await _mcp_http_tool_call(
+                http,
+                tokens["aquiles"],
+                "t3_create_project",
+                {"path": "nope", "create_directory": False},
+            )
+            assert code == 200 and is_err
+            error_bodies.append(body)
+            e = _read_audit_entries(audit)[-1]
+            assert e["decision"] == "deny"
+            assert e["client_id"] == "aquiles"
+            assert e["auth_source"] == "static_bearer"
+            assert "project_id" not in e
+
+            # creator-bot CAN create_project
+            code, is_err, payload, _ = await _mcp_http_tool_call(
+                http,
+                tokens["creator"],
+                "t3_create_project",
+                {"path": "creator-new", "create_directory": False},
+            )
+            assert code == 200 and not is_err
+            assert _extract_mcp_structured(payload)["projectId"] == "proj:creator-new"
+            e = _read_audit_entries(audit)[-1]
+            assert e["client_id"] == "creator-bot"
+            assert e["auth_source"] == "static_bearer"
+            assert e["decision"] == "allow"
+
+            # aquiles allowed on p-bruno-only across remaining 4 tools
+            for tool, args in (
+                ("t3_list_threads", {"project_id": "p-bruno-only"}),
+                ("t3_start_thread", {"project_id": "p-bruno-only", "message": "hello ma"}),
+                ("t3_get_thread", {"thread_id": "th-bruno", "messages": 0}),
+                ("t3_send_message", {"thread_id": "th-bruno", "message": "follow up"}),
+            ):
+                code, is_err, _, body = await _mcp_http_tool_call(
+                    http, tokens["aquiles"], tool, args
+                )
+                assert code == 200 and not is_err, f"{tool} failed: {body}"
+                e = _read_audit_entries(audit)[-1]
+                assert e["client_id"] == "aquiles"
+                assert e["auth_source"] == "static_bearer"
+                assert e["decision"] == "allow"
+
+            # aquiles denied on p-other / p-corp / p-outside and denied provider -> project_id/provider/model omitted on deny
+            for tool, args in (
+                ("t3_list_threads", {"project_id": "p-other"}),
+                ("t3_list_threads", {"project_id": "p-corp"}),
+                ("t3_start_thread", {"project_id": "p-other", "message": "nope"}),
+                ("t3_get_thread", {"thread_id": "th-other", "messages": 0}),
+                ("t3_send_message", {"thread_id": "th-other", "message": "nope"}),
+            ):
+                code, is_err, _, body = await _mcp_http_tool_call(
+                    http, tokens["aquiles"], tool, args
+                )
+                assert code == 200 and is_err
+                error_bodies.append(body)
+                e = _read_audit_entries(audit)[-1]
+                assert e["decision"] == "deny"
+                assert e["client_id"] == "aquiles"
+                assert e["auth_source"] == "static_bearer"
+                assert "project_id" not in e
+
+            # Denied provider in t3_start_thread omits provider/model on deny and never echoes provider
+            code, is_err, _, body = await _mcp_http_tool_call(
+                http,
+                tokens["aquiles"],
+                "t3_start_thread",
+                {
+                    "project_id": "p-bruno-only",
+                    "message": "check prov",
+                    "provider": "blocked_prov",
+                    "model": "m1",
+                },
+            )
+            assert code == 200 and is_err
+            assert "blocked_prov" not in body
+            error_bodies.append(body)
+            e = _read_audit_entries(audit)[-1]
+            assert e["decision"] == "deny"
+            assert e["project_id"] == "p-bruno-only"
+            assert e["reason"] == "Provider is not allowed"
+            assert "blocked_prov" not in e["reason"]
+            assert "provider" not in e
+            assert "model" not in e
+
+            # Denied thread provider in t3_send_message never echoes provider in error or audit reason
+            code, is_err, _, body = await _mcp_http_tool_call(
+                http,
+                tokens["aquiles"],
+                "t3_send_message",
+                {"thread_id": "th-blocked-prov", "message": "blocked thread follow up"},
+            )
+            assert code == 200 and is_err
+            assert "blocked_thread_prov" not in body
+            error_bodies.append(body)
+            e = _read_audit_entries(audit)[-1]
+            assert e["decision"] == "deny"
+            assert e["project_id"] == "p-bruno-only"
+            assert e["thread_id"] == "th-blocked-prov"
+            assert e["provider"] == "blocked_thread_prov"
+            assert e["reason"] == "Provider is not allowed"
+            assert "blocked_thread_prov" not in e["reason"]
+
+            # E2E proof: upstream T3ClientError with composite Bearer-KV and adjacent-token payloads is redacted in MCP error and audit.jsonl
+            from t3_dispatcher.t3_client import T3ClientError
+
+            orig_start_thread = fake_client.start_thread
+            upstream_error_payloads = (
+                "upstream rejected token:Bearer :SECRET123",
+                "upstream rejected secret= token= AKIA1234567890123456Bearer SECRET123",
+                "upstream rejected token= AKIA1234567890123456Bearer SECRET123",
+                "upstream rejected secret= token= SECRET123",
+                "upstream rejected AKIA1234567890123456Bearer SECRET123",
+            )
+            for err_payload in upstream_error_payloads:
+
+                async def _failing_start_thread(
+                    project_id: str,
+                    message: str,
+                    _err_payload: str = err_payload,
+                    **kwargs: Any,
+                ) -> dict[str, Any]:
+                    raise T3ClientError(_err_payload)
+
+                fake_client.start_thread = _failing_start_thread  # type: ignore[method-assign]
+                try:
+                    code, is_err, _, body = await _mcp_http_tool_call(
+                        http,
+                        tokens["aquiles"],
+                        "t3_start_thread",
+                        {"project_id": "p-bruno-only", "message": "trigger upstream error"},
+                    )
+                finally:
+                    fake_client.start_thread = orig_start_thread  # type: ignore[method-assign]
+                assert code == 200 and is_err
+                assert "SECRET123" not in body
+                assert "AKIA1234567890123456" not in body
+                error_bodies.append(body)
+                e = _read_audit_entries(audit)[-1]
+                assert e["decision"] == "error"
+                assert e["project_id"] == "p-bruno-only"
+                assert "SECRET123" not in e["reason"]
+                assert "AKIA1234567890123456" not in e["reason"]
+
+            # (a3) Unlisted Bearer (rogue-bot) -> deny in 6/6, 0 T3 calls, 0 idempotency writes, project_id/thread_id absent
+            fake_client.calls.clear()
+            for tool, args in (
+                ("t3_list_projects", {}),
+                ("t3_create_project", {"path": "rogue-proj", "create_directory": False}),
+                ("t3_list_threads", {"project_id": "p-bruno-only"}),
+                (
+                    "t3_start_thread",
+                    {
+                        "project_id": "p-bruno-only",
+                        "message": "rogue",
+                        "idempotency_key": "rogue-key-1",
+                    },
+                ),
+                ("t3_get_thread", {"thread_id": "th-bruno", "messages": 0}),
+                ("t3_send_message", {"thread_id": "th-bruno", "message": "rogue"}),
+                ("t3_get_thread", {"thread_id": "ghp_testfixtureonly", "messages": 0}),
+                ("t3_send_message", {"thread_id": "ghp_testfixtureonly", "message": "rogue"}),
+            ):
+                code, is_err, _, body = await _mcp_http_tool_call(
+                    http, tokens["rogue"], tool, args
+                )
+                assert code == 200 and is_err
+                assert "not authorized" in body
+                error_bodies.append(body)
+                e = _read_audit_entries(audit)[-1]
+                assert e["decision"] == "deny"
+                assert e["client_id"] == "rogue-bot"
+                assert e["auth_source"] == "static_bearer"
+                assert "project_id" not in e
+                assert "thread_id" not in e
+                assert "provider" not in e
+                assert "model" not in e
+            assert fake_client.calls == []
+            assert not store.path.exists()
+
+            # (a4) Valid OAuth (jeff) -> 6/6 global scope (including p-other), auth_source="github_oauth", client_id="42"
+            code, is_err, payload, _ = await _mcp_http_tool_call(
+                http, tokens["oauth_jeff"], "t3_list_projects", {}
+            )
+            assert code == 200 and not is_err
+            listed_ids = sorted(p["projectId"] for p in _extract_mcp_structured(payload)["projects"])
+            assert "p-bruno-only" in listed_ids and "p-other" in listed_ids
+            e = _read_audit_entries(audit)[-1]
+            assert e["tool"] == "t3_list_projects"
+            assert e["actor"] == "jeff"
+            assert e["auth_method"] == "github_oauth"
+            assert e["client_id"] == "42"
+            assert e["auth_source"] == "github_oauth"
+            assert e["decision"] == "allow"
+
+            for tool, args in (
+                ("t3_list_threads", {"project_id": "p-unknown"}),
+                ("t3_start_thread", {"project_id": "p-unknown", "message": "unk"}),
+            ):
+                code, is_err, _, body = await _mcp_http_tool_call(
+                    http, tokens["oauth_jeff"], tool, args
+                )
+                assert code == 200 and is_err
+                assert "p-unknown" not in body
+                error_bodies.append(body)
+                e_unk = _read_audit_entries(audit)[-1]
+                assert e_unk["decision"] == "deny"
+                assert e_unk["auth_source"] == "github_oauth"
+                assert "project_id" not in e_unk
+                assert e_unk["reason"] == "Unknown projectId"
+
+            for tool, args in (
+                ("t3_create_project", {"path": "jeff-proj", "create_directory": False}),
+                ("t3_list_threads", {"project_id": "p-other"}),
+                ("t3_start_thread", {"project_id": "p-other", "message": "jeff msg"}),
+                ("t3_get_thread", {"thread_id": "th-other", "messages": 0}),
+                ("t3_send_message", {"thread_id": "th-other", "message": "jeff reply"}),
+            ):
+                code, is_err, _, body = await _mcp_http_tool_call(
+                    http, tokens["oauth_jeff"], tool, args
+                )
+                assert code == 200 and not is_err, f"oauth {tool} failed: {body}"
+                e = _read_audit_entries(audit)[-1]
+                assert e["actor"] == "jeff"
+                assert e["auth_method"] == "github_oauth"
+                assert e["client_id"] == "42"
+                assert e["auth_source"] == "github_oauth"
+                assert e["decision"] == "allow"
+
+    audit_text = audit.path.read_text(encoding="utf-8")
+    _assert_no_policy_leaks(
+        audit_text,
+        error_bodies,
+        forbidden_tokens=(
+            *tokens.values(),
+            "gh-test-super-secret",
+            str(policies_file),
+            policies_file.name,
+            "configured:",
+            "ghp_testfixtureonly",
+            "blocked_prov",
+            "p-unknown",
+            "SECRET123",
+            "AKIA1234567890123456",
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_multiauth_http_mcp_claim_confusion_denied_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bloco A (a5): claim confusion OAuth->Bearer via MultiAuth.verify_token real -> deny 6/6."""
+    import httpx
+
+    from t3_dispatcher.auth import GatedGitHubProvider
+
+    settings, fake_client, audit, store, tokens, _ = _build_multiauth_http_test_env(tmp_path)
+
+    async def fake_confused_oauth_verify(
+        _self: GatedGitHubProvider, tok: str
+    ) -> AccessToken | None:
+        if tok == tokens["oauth_confused"]:
+            return AccessToken(
+                token=tok,
+                client_id="aquiles",
+                scopes=["user"],
+                subject="aquiles",
+                claims={"auth_method": "bearer", "login": "jeff"},
+            )
+        return None
+
+    monkeypatch.setattr(GatedGitHubProvider, "verify_token", fake_confused_oauth_verify)
+    app = create_http_app(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            for tool, args in (
+                ("t3_list_projects", {}),
+                ("t3_create_project", {"path": "confused-proj", "create_directory": False}),
+                ("t3_list_threads", {"project_id": "p-bruno-only"}),
+                (
+                    "t3_start_thread",
+                    {
+                        "project_id": "p-bruno-only",
+                        "message": "authorized",
+                        "idempotency_key": "confused-key-1",
+                    },
+                ),
+                ("t3_get_thread", {"thread_id": "th-bruno", "messages": 0}),
+                ("t3_send_message", {"thread_id": "th-bruno", "message": "authorized"}),
+            ):
+                code, is_err, _, body = await _mcp_http_tool_call(
+                    http, tokens["oauth_confused"], tool, args
+                )
+                assert code == 200 and is_err
+                assert "Authentication source does not match claims: not authorized" in body
+                e = _read_audit_entries(audit)[-1]
+                assert e["decision"] == "deny"
+                assert e["actor"] == "invalid-identity"
+                assert e["auth_method"] == "invalid_multiauth"
+                assert "client_id" not in e
+                assert e["auth_source"] == "github_oauth"
+                assert "project_id" not in e
+                assert "thread_id" not in e
+                assert e["reason"] == "Authentication source does not match claims: not authorized"
+
+    assert fake_client.calls == []
+    assert not store.path.exists()
+    assert tokens["oauth_confused"] not in audit.path.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_multiauth_idempotency_http_mcp_isolation_and_single_provider_compat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bloco A (a6): isolamento OAuth(42) vs Bearer(42), replay proprio, conflito e single-provider compat (incl. 'ops team')."""
+    import httpx
+
+    from t3_dispatcher.auth import GatedGitHubProvider, hash_token
+
+    settings, fake_client, audit, store, tokens, _ = _build_multiauth_http_test_env(tmp_path)
+
+    async def fake_oauth_verify(_self: GatedGitHubProvider, tok: str) -> AccessToken | None:
+        if tok == tokens["oauth_42"]:
+            return AccessToken(
+                token=tok,
+                client_id="42",
+                scopes=["user"],
+                subject="42",
+                claims={"sub": "42", "login": "42"},
+            )
+        return None
+
+    monkeypatch.setattr(GatedGitHubProvider, "verify_token", fake_oauth_verify)
+    app = create_http_app(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+
+    idem_args = {
+        "project_id": "p-bruno-only",
+        "message": "same payload",
+        "idempotency_key": "shared-42-http-key",
+    }
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            # OAuth(42) first call + replay
+            c1, e1, p1, _ = await _mcp_http_tool_call(
+                http, tokens["oauth_42"], "t3_start_thread", idem_args
+            )
+            assert c1 == 200 and not e1
+            tid_oa_1 = _extract_mcp_structured(p1)["threadId"]
+
+            c2, e2, p2, _ = await _mcp_http_tool_call(
+                http, tokens["oauth_42"], "t3_start_thread", idem_args
+            )
+            assert c2 == 200 and not e2
+            assert _extract_mcp_structured(p2)["threadId"] == tid_oa_1
+            assert len(fake_client.started) == 1
+
+            # Bearer(42) with same key & payload gets a distinct thread (0 cross-principal replay)
+            c3, e3, p3, _ = await _mcp_http_tool_call(
+                http, tokens["bearer42"], "t3_start_thread", idem_args
+            )
+            assert c3 == 200 and not e3
+            tid_br_1 = _extract_mcp_structured(p3)["threadId"]
+            assert tid_br_1 != tid_oa_1
+            assert len(fake_client.started) == 2
+
+            # Bearer(42) own replay
+            c4, e4, p4, _ = await _mcp_http_tool_call(
+                http, tokens["bearer42"], "t3_start_thread", idem_args
+            )
+            assert c4 == 200 and not e4
+            assert _extract_mcp_structured(p4)["threadId"] == tid_br_1
+            assert len(fake_client.started) == 2
+
+            # Bearer(42) conflict on different payload
+            c5, e5, _, body5 = await _mcp_http_tool_call(
+                http,
+                tokens["bearer42"],
+                "t3_start_thread",
+                {**idem_args, "message": "different payload"},
+            )
+            assert c5 == 200 and e5
+            assert "different" in body5.lower() or "conflict" in body5.lower()
+
+    ma_completed_records = [
+        rec
+        for line in store.path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and (rec := json.loads(line)).get("status") == "completed"
+    ]
+    assert len(ma_completed_records) == 2
+    assert {rec["actor"] for rec in ma_completed_records} == {
+        build_idempotency_scope(
+            client_id='["github_oauth","42",null,"42"]',
+            actor="42",
+        ),
+        build_idempotency_scope(
+            client_id='["static_bearer","42",null,"42"]',
+            actor="42",
+        ),
+    }
+
+    # Single-provider Bearer compatibility: no auth_source, scope_key identical to 3f1a602a,
+    # including client_id with space ("ops team") preserving scope_changed == False
+    sp_root = tmp_path / "sp"
+    (sp_root / "allowed" / "proj-1").mkdir(parents=True)
+    sp_tok_plain = "tok_sp_aquiles_1"
+    sp_tok_space = "tok_sp_ops_team_2"
+    sp_tokens_file = sp_root / "tokens.sha256"
+    sp_tokens_file.write_text(
+        f"aquiles:{hash_token(sp_tok_plain)}\n"
+        f"ops team:{hash_token(sp_tok_space)}\n",
+        encoding="utf-8",
+    )
+    os.chmod(sp_tokens_file, 0o600)
+    sp_state = sp_root / "state"
+    sp_settings = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(sp_root / "allowed"),
+            "T3_DISPATCHER_STATE_DIR": str(sp_state),
+            "T3_DISPATCHER_BEARER_TOKENS_FILE": str(sp_tokens_file),
+        }
+    )
+    sp_client = FakeT3Client(
+        projects=[ProjectInfo("p-1", "Proj 1", str(sp_root / "allowed" / "proj-1"))],
+        threads={},
+    )
+    sp_audit = AuditLogger(sp_state)
+    sp_store = IdempotencyStore(sp_state)
+    sp_app = create_http_app(
+        sp_settings, t3_client=sp_client, audit_logger=sp_audit, idempotency_store=sp_store
+    )
+    async with sp_app.router.lifespan_context(sp_app):
+        transport = httpx.ASGITransport(app=sp_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            c_aq, e_aq, _, _ = await _mcp_http_tool_call(
+                http,
+                sp_tok_plain,
+                "t3_start_thread",
+                {"project_id": "p-1", "message": "sp-aq", "idempotency_key": "sp-key-1"},
+            )
+            assert c_aq == 200 and not e_aq
+
+            c_op, e_op, _, _ = await _mcp_http_tool_call(
+                http,
+                sp_tok_space,
+                "t3_start_thread",
+                {"project_id": "p-1", "message": "sp-ops", "idempotency_key": "sp-key-2"},
+            )
+            assert c_op == 200 and not e_op
+
+    sp_entries = _read_audit_entries(sp_audit)
+    assert len(sp_entries) == 2
+    assert "auth_source" not in sp_entries[0]
+    assert sp_entries[0]["actor"] == "aquiles"
+    assert sp_entries[0]["client_id"] == "aquiles"
+    assert "auth_source" not in sp_entries[1]
+    assert sp_entries[1]["actor"] == "unknown"
+    assert "client_id" not in sp_entries[1]
+
+    idem_records = [
+        json.loads(line)
+        for line in sp_store.path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("status") == "completed"
+    ]
+    by_key = {rec["idempotency_key"]: rec["actor"] for rec in idem_records}
+    assert by_key["sp-key-1"] == build_idempotency_scope(client_id="aquiles", actor="aquiles")
+    assert by_key["sp-key-2"] == build_idempotency_scope(client_id="ops team", actor="ops team")
+
+
+def test_multiauth_resolve_token_identity_forged_spoof_confusion_and_policy_errors() -> None:
+    """Bloco B: unitarios puros de _resolve_token_identity e _audit_policy_reason."""
+    import t3_dispatcher.server as server_mod
+    from t3_dispatcher.audit import redact_reason
+    from t3_dispatcher.policy import PolicyError
+
+    resolve = server_mod._resolve_token_identity
+
+    # Case 1: insecure_no_auth (token=None, require_auth=False)
+    r1 = resolve(None, require_auth=False, expect_multiauth=False)
+    assert (r1.actor, r1.audit_actor, r1.auth_method, r1.identity_error) == (
+        "local-unauthenticated",
+        "local-unauthenticated",
+        "none",
+        None,
+    )
+
+    # Case 2: token=None in authenticated / MultiAuth mode
+    for req_auth, exp_ma in ((True, False), (False, True), (True, True)):
+        r2 = resolve(None, require_auth=req_auth, expect_multiauth=exp_ma)
+        assert r2.actor == "local-unauthenticated"
+        assert r2.audit_actor == "local-unauthenticated"
+        assert r2.auth_method == "none"
+        assert r2.audit_client_id is None
+        assert r2.auth_source is None
+        assert r2.identity_error == server_mod._ERR_AUTH_REQUIRED
+
+    # Case 4: single-provider Bearer with space in client_id ("ops team") preserves scope_key
+    tok_ops = AccessToken(
+        token="tok",
+        client_id="ops team",
+        scopes=["user"],
+        subject="ops team",
+        claims={"sub": "ops team", "auth_method": "bearer"},
+    )
+    r4 = resolve(tok_ops, require_auth=True, expect_multiauth=False)
+    assert r4.identity_error is None
+    assert r4.actor == "ops team"
+    assert r4.audit_actor == "unknown"
+    assert r4.policy_client_id == "ops team"
+    assert r4.idempotency_client_id == "ops team"
+    assert r4.audit_client_id is None
+    assert build_idempotency_scope(
+        client_id=r4.idempotency_client_id, actor=r4.actor
+    ) == build_idempotency_scope(client_id="ops team", actor="ops team")
+
+    # Case 5: unknown auth_method and invalid_github_oauth fail-closed even without client_policies
+    tok_unknown = AccessToken(
+        token="tok",
+        client_id="aquiles",
+        scopes=["user"],
+        subject="aquiles",
+        claims={"auth_method": "custom_jwt"},
+    )
+    r5a = resolve(tok_unknown, require_auth=True, expect_multiauth=False)
+    assert r5a.auth_method == "custom_jwt"
+    assert r5a.audit_client_id == "aquiles"
+    assert r5a.identity_error == server_mod._ERR_AUTH_METHOD_UNSUPPORTED
+
+    tok_bad_gh = AccessToken(
+        token="tok",
+        client_id="gh-client",
+        scopes=["user"],
+        subject="gh-sub",
+        claims={"auth_method": "github_oauth", "login": "   "},
+    )
+    r5b = resolve(tok_bad_gh, require_auth=True, expect_multiauth=False)
+    assert r5b.auth_method == "invalid_github_oauth"
+    assert r5b.audit_client_id == "gh-client"
+    assert r5b.identity_error == server_mod._ERR_AUTH_METHOD_UNSUPPORTED
+
+    # Case 6: forged original_client_id when expect_multiauth=False
+    tok_forged_sp = AccessToken(
+        token="tok",
+        client_id='["static_bearer","aquiles",null,"aquiles"]',
+        original_client_id="aquiles",
+        scopes=["user"],
+        subject="aquiles",
+        claims={"auth_method": "bearer"},
+    )
+    r6 = resolve(tok_forged_sp, require_auth=True, expect_multiauth=False)
+    assert (r6.actor, r6.audit_actor, r6.auth_method, r6.audit_client_id, r6.auth_source) == (
+        "invalid-identity",
+        "invalid-identity",
+        "invalid_multiauth",
+        None,
+        None,
+    )
+    assert r6.identity_error == server_mod._ERR_MULTIAUTH_INVALID
+
+    # Case 7: MultiAuth without original_client_id
+    tok_no_orig = AccessToken(
+        token="tok",
+        client_id="aquiles",
+        scopes=["user"],
+        subject="aquiles",
+        claims={"auth_method": "bearer"},
+    )
+    r7 = resolve(tok_no_orig, require_auth=True, expect_multiauth=True)
+    assert r7.auth_method == "invalid_multiauth"
+    assert r7.identity_error == server_mod._ERR_MULTIAUTH_INVALID
+
+    # Case 10: malformed JSON, wrong length, bad original_client_id, mismatch cid/iss/sub, non-canonical JSON
+    invalid_envelopes = [
+        AccessToken(
+            token="t",
+            client_id="{not-json",
+            original_client_id="aquiles",
+            scopes=["user"],
+            subject="aquiles",
+            claims={"auth_method": "bearer"},
+        ),
+        AccessToken(
+            token="t",
+            client_id='["static_bearer","aquiles",null]',
+            original_client_id="aquiles",
+            scopes=["user"],
+            subject="aquiles",
+            claims={"auth_method": "bearer"},
+        ),
+        AccessToken(
+            token="t",
+            client_id='["static_bearer","",null,""]',
+            original_client_id="",
+            scopes=["user"],
+            subject="",
+            claims={"auth_method": "bearer"},
+        ),
+        AccessToken(
+            token="t",
+            client_id='["static_bearer","ops team",null,"ops team"]',
+            original_client_id="ops team",
+            scopes=["user"],
+            subject="ops team",
+            claims={"auth_method": "bearer"},
+        ),
+        AccessToken(
+            token="t",
+            client_id='["static_bearer","bad\\nline",null,"bad\\nline"]',
+            original_client_id="bad\nline",
+            scopes=["user"],
+            subject="bad\nline",
+            claims={"auth_method": "bearer"},
+        ),
+        AccessToken(
+            token="t",
+            client_id='["static_bearer","Bearer secret",null,"Bearer secret"]',
+            original_client_id="Bearer secret",
+            scopes=["user"],
+            subject="Bearer secret",
+            claims={"auth_method": "bearer"},
+        ),
+        AccessToken(
+            token="t",
+            client_id='["static_bearer","ghp_1234567890abcdef",null,"ghp_1234567890abcdef"]',
+            original_client_id="ghp_1234567890abcdef",
+            scopes=["user"],
+            subject="ghp_1234567890abcdef",
+            claims={"auth_method": "bearer"},
+        ),
+        AccessToken(
+            token="t",
+            client_id='["static_bearer","eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",null,"x"]',
+            original_client_id="eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+            scopes=["user"],
+            subject="x",
+            claims={"auth_method": "bearer"},
+        ),
+        AccessToken(
+            token="t",
+            client_id='["static_bearer","other",null,"aquiles"]',
+            original_client_id="aquiles",
+            scopes=["user"],
+            subject="aquiles",
+            claims={"auth_method": "bearer"},
+        ),
+        AccessToken(
+            token="t",
+            client_id='["static_bearer","aquiles","https://wrong-iss","aquiles"]',
+            original_client_id="aquiles",
+            scopes=["user"],
+            subject="aquiles",
+            claims={"auth_method": "bearer", "iss": "https://real-iss"},
+        ),
+        AccessToken(
+            token="t",
+            client_id='["static_bearer","aquiles",null,"wrong-sub"]',
+            original_client_id="aquiles",
+            scopes=["user"],
+            subject="aquiles",
+            claims={"auth_method": "bearer"},
+        ),
+        AccessToken(
+            token="t",
+            client_id='["static_bearer", "aquiles", null, "aquiles"]',
+            original_client_id="aquiles",
+            scopes=["user"],
+            subject="aquiles",
+            claims={"auth_method": "bearer"},
+        ),
+    ]
+    for tok in invalid_envelopes:
+        res = resolve(tok, require_auth=True, expect_multiauth=True)
+        assert res.auth_method == "invalid_multiauth"
+        assert res.audit_actor == "invalid-identity"
+        assert res.audit_client_id is None
+        assert res.auth_source is None
+        assert res.identity_error == server_mod._ERR_MULTIAUTH_INVALID
+
+    # Case 11: unrecognized source_id or configured:<hash>
+    for bad_src in ("configured:deadbeef", "unknown_source"):
+        tok_src = AccessToken(
+            token="t",
+            client_id=json.dumps([bad_src, "aquiles", None, "aquiles"], separators=(",", ":")),
+            original_client_id="aquiles",
+            scopes=["user"],
+            subject="aquiles",
+            claims={"auth_method": "bearer"},
+        )
+        res = resolve(tok_src, require_auth=True, expect_multiauth=True)
+        assert res.auth_method == "invalid_multiauth"
+        assert res.auth_source is None
+        assert res.identity_error == server_mod._ERR_MULTIAUTH_SOURCE
+
+    # Case 12: binding mismatch (claim confusion)
+    tok_conf_oa = AccessToken(
+        token="t",
+        client_id='["github_oauth","aquiles",null,"aquiles"]',
+        original_client_id="aquiles",
+        scopes=["user"],
+        subject="aquiles",
+        claims={"auth_method": "bearer", "login": "jeff"},
+    )
+    r12a = resolve(tok_conf_oa, require_auth=True, expect_multiauth=True)
+    assert r12a.auth_method == "invalid_multiauth"
+    assert r12a.auth_source == "github_oauth"
+    assert r12a.identity_error == server_mod._ERR_MULTIAUTH_BINDING
+
+    tok_conf_br = AccessToken(
+        token="t",
+        client_id='["static_bearer","42",null,"42"]',
+        original_client_id="42",
+        scopes=["user"],
+        subject="42",
+        claims={"login": "jeff"},
+    )
+    r12b = resolve(tok_conf_br, require_auth=True, expect_multiauth=True)
+    assert r12b.auth_method == "invalid_multiauth"
+    assert r12b.auth_source == "static_bearer"
+    assert r12b.identity_error == server_mod._ERR_MULTIAUTH_BINDING
+
+    # All 5 identity policy error constants are preserved verbatim under message="authorized" and redact_reason
+    assert len(server_mod._IDENTITY_POLICY_ERRORS) == 5
+    for constant in server_mod._IDENTITY_POLICY_ERRORS:
+        assert "not authorized" in constant
+        assert redact_reason(constant) == constant
+        assert server_mod._audit_policy_reason(PolicyError(constant), message="authorized") == constant
+    # Dynamic PolicyError containing message continues to be redacted
+    assert (
+        server_mod._audit_policy_reason(
+            PolicyError("Failed on authorized payload"), message="authorized"
+        )
+        == "Failed on [REDACTED] payload"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_client_policies", [True, False])
+async def test_multiauth_handlers_forged_confusion_identity_error_audit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_client_policies: bool,
+) -> None:
+    """Bloco C: handlers com Client(mcp) provando fail-closed com e sem client_policies, ordem #5->#4->#6 e preservacao das 5 constantes sob message='authorized'."""
+    import t3_dispatcher.server as server_mod
+    from t3_dispatcher.auth import hash_token
+
+    allowed_root = tmp_path / "allowed"
+    (allowed_root / "bruno-app").mkdir(parents=True)
+    tokens_file = tmp_path / "tokens.sha256"
+    tokens_file.write_text(f"aquiles:{hash_token('tok-aq')}\n", encoding="utf-8")
+    os.chmod(tokens_file, 0o600)
+
+    state_dir = tmp_path / "state"
+    env: dict[str, str] = {
+        "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+        "T3_DISPATCHER_STATE_DIR": str(state_dir),
+        "T3_DISPATCHER_PUBLIC_URL": "https://dispatcher.example.ts.net",
+        "T3_DISPATCHER_GITHUB_CLIENT_ID": "gh-cid",
+        "T3_DISPATCHER_GITHUB_CLIENT_SECRET": "gh-csecret",
+        "T3_DISPATCHER_ALLOWED_GITHUB_USERS": "jeff",
+        "T3_DISPATCHER_ALLOW_REGISTER": "false",
+        "T3_DISPATCHER_BEARER_TOKENS_FILE": str(tokens_file),
+    }
+    if with_client_policies:
+        pol_file = tmp_path / "policies.json"
+        pol_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "clients": {
+                        "aquiles": {
+                            "allowed_project_ids": ["p-bruno-only"],
+                            "allow_create_project": False,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(pol_file, 0o600)
+        env["T3_DISPATCHER_CLIENT_POLICIES_FILE"] = str(pol_file)
+
+    settings = Settings.from_env(env)
+    fake_client = FakeT3Client(
+        projects=[ProjectInfo("p-bruno-only", "Bruno App", str(allowed_root / "bruno-app"))],
+        threads={
+            "th-bruno": {
+                "thread": {"threadId": "th-bruno", "projectId": "p-bruno-only", "status": "idle"},
+                "messages": [],
+            }
+        },
+    )
+    audit = AuditLogger(state_dir)
+    store = IdempotencyStore(state_dir)
+    mcp = create_mcp_server(
+        settings, t3_client=fake_client, audit_logger=audit, idempotency_store=store
+    )
+
+    current_token: AccessToken | None = None
+    monkeypatch.setattr(server_mod, "get_access_token", lambda: current_token)
+
+    cases: list[tuple[str, AccessToken | None, str, str, str | None, str]] = [
+        (
+            "none-in-auth-mode",
+            None,
+            "local-unauthenticated",
+            "none",
+            None,
+            server_mod._ERR_AUTH_REQUIRED,
+        ),
+        (
+            "malformed-json",
+            AccessToken(
+                token="t",
+                client_id="{bad",
+                original_client_id="aquiles",
+                scopes=["user"],
+                subject="aquiles",
+                claims={"auth_method": "bearer"},
+            ),
+            "invalid-identity",
+            "invalid_multiauth",
+            None,
+            server_mod._ERR_MULTIAUTH_INVALID,
+        ),
+        (
+            "forged-secret-orig",
+            AccessToken(
+                token="t",
+                client_id='["static_bearer","ghp_1234567890abcdef",null,"ghp_1234567890abcdef"]',
+                original_client_id="ghp_1234567890abcdef",
+                scopes=["user"],
+                subject="ghp_1234567890abcdef",
+                claims={"auth_method": "bearer"},
+            ),
+            "invalid-identity",
+            "invalid_multiauth",
+            None,
+            server_mod._ERR_MULTIAUTH_INVALID,
+        ),
+        (
+            "forged-jwt-orig",
+            AccessToken(
+                token="t",
+                client_id='["static_bearer","eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",null,"x"]',
+                original_client_id="eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+                scopes=["user"],
+                subject="x",
+                claims={"auth_method": "bearer"},
+            ),
+            "invalid-identity",
+            "invalid_multiauth",
+            None,
+            server_mod._ERR_MULTIAUTH_INVALID,
+        ),
+        (
+            "unknown-source",
+            AccessToken(
+                token="t",
+                client_id='["configured:deadbeef","aquiles",null,"aquiles"]',
+                original_client_id="aquiles",
+                scopes=["user"],
+                subject="aquiles",
+                claims={"auth_method": "bearer"},
+            ),
+            "invalid-identity",
+            "invalid_multiauth",
+            None,
+            server_mod._ERR_MULTIAUTH_SOURCE,
+        ),
+        (
+            "claim-confusion",
+            AccessToken(
+                token="t",
+                client_id='["github_oauth","aquiles",null,"aquiles"]',
+                original_client_id="aquiles",
+                scopes=["user"],
+                subject="aquiles",
+                claims={"auth_method": "bearer", "login": "jeff"},
+            ),
+            "invalid-identity",
+            "invalid_multiauth",
+            "github_oauth",
+            server_mod._ERR_MULTIAUTH_BINDING,
+        ),
+    ]
+
+    with (
+        mock.patch.object(audit, "ensure_ready", wraps=audit.ensure_ready) as ensure_ready_spy,
+        mock.patch.object(store, "key_lock", wraps=store.key_lock) as key_lock_spy,
+        mock.patch.object(store, "reserve", wraps=store.reserve) as reserve_spy,
+    ):
+        async with Client(mcp) as client:
+            for label, tok, exp_actor, exp_method, exp_source, exp_reason in cases:
+                current_token = tok
+                fake_client.calls.clear()
+                for tool_name, args in (
+                    ("t3_list_projects", {}),
+                    ("t3_create_project", {"path": "nope", "create_directory": False}),
+                    ("t3_list_threads", {"project_id": "p-bruno-only"}),
+                    (
+                        "t3_start_thread",
+                        {
+                            "project_id": "p-bruno-only",
+                            "message": "authorized",
+                            "idempotency_key": f"k-{label}",
+                        },
+                    ),
+                    ("t3_get_thread", {"thread_id": "th-bruno", "messages": 0}),
+                    ("t3_send_message", {"thread_id": "th-bruno", "message": "authorized"}),
+                ):
+                    ensure_before = ensure_ready_spy.call_count
+                    with pytest.raises(Exception, match=exp_reason):
+                        await client.call_tool(tool_name, args)
+                    if tool_name == "t3_start_thread":
+                        assert ensure_ready_spy.call_count == ensure_before
+                    e = _read_audit_entries(audit)[-1]
+                    assert e["tool"] == tool_name
+                    assert e["decision"] == "deny"
+                    assert e["actor"] == exp_actor
+                    assert e["auth_method"] == exp_method
+                    assert "client_id" not in e
+                    assert e.get("auth_source") == exp_source
+                    assert "project_id" not in e
+                    assert "thread_id" not in e
+                    assert "provider" not in e
+                    assert "model" not in e
+                    assert e["reason"] == exp_reason
+                assert fake_client.calls == []
+
+    # Also verify single-provider unknown auth_method fails closed across all 6 tools even with client_policies=None
+    sp_state = tmp_path / "sp-unknown-state"
+    sp_settings = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_root),
+            "T3_DISPATCHER_STATE_DIR": str(sp_state),
+            "T3_DISPATCHER_BEARER_TOKENS_FILE": str(tokens_file),
+        }
+    )
+    sp_audit = AuditLogger(sp_state)
+    sp_store = IdempotencyStore(sp_state)
+    sp_mcp = create_mcp_server(
+        sp_settings, t3_client=fake_client, audit_logger=sp_audit, idempotency_store=sp_store
+    )
+    current_token = AccessToken(
+        token="t",
+        client_id="aquiles",
+        scopes=["user"],
+        subject="aquiles",
+        claims={"auth_method": "custom_jwt"},
+    )
+    fake_client.calls.clear()
+    async with Client(sp_mcp) as sp_client:
+        for sp_tool, sp_args in (
+            ("t3_list_projects", {}),
+            ("t3_create_project", {"path": "nope", "create_directory": False}),
+            ("t3_list_threads", {"project_id": "p-bruno-only"}),
+            (
+                "t3_start_thread",
+                {
+                    "project_id": "p-bruno-only",
+                    "message": "authorized",
+                    "idempotency_key": "k-custom-jwt",
+                },
+            ),
+            ("t3_get_thread", {"thread_id": "th-bruno", "messages": 0}),
+            ("t3_send_message", {"thread_id": "th-bruno", "message": "authorized"}),
+        ):
+            with pytest.raises(Exception, match=server_mod._ERR_AUTH_METHOD_UNSUPPORTED):
+                await sp_client.call_tool(sp_tool, sp_args)
+            sp_entry = _read_audit_entries(sp_audit)[-1]
+            assert sp_entry["tool"] == sp_tool
+            assert sp_entry["decision"] == "deny"
+            assert sp_entry["auth_method"] == "custom_jwt"
+            assert sp_entry["reason"] == server_mod._ERR_AUTH_METHOD_UNSUPPORTED
+            assert "project_id" not in sp_entry
+            assert "thread_id" not in sp_entry
+    assert fake_client.calls == []
+    assert not sp_store.path.exists()
+
+    assert key_lock_spy.call_count == 0
+    assert reserve_spy.call_count == 0
+    assert not store.path.exists()
+    audit_text = audit.path.read_text(encoding="utf-8")
+    for secret in ("ghp_1234567890abcdef", "eyJhbGciOiJIUzI1NiJ9"):
+        assert secret not in audit_text
