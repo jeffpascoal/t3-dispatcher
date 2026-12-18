@@ -32,6 +32,7 @@ import logging
 import os
 import re
 import stat
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,14 +44,12 @@ _URL_CREDENTIALS_RE = re.compile(r"(://)[^\s/@]++@")
 _COOKIE_HEADER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie[ \t]*+[:=][ \t]*+)[^\r\n]++"
 )
-_AUTHORIZATION_RE = re.compile(
-    r"(?i)\b(authorization[ \t]*+:[ \t]*+)(?:[a-z][a-z0-9_-]*+[ \t]++)?[^\s,;\"']++"
-)
-_BEARER_RE = re.compile(r"(?i)\b(bearer(?![ \t]*+[:=])[ \t]++)[^\s,;\"']++")
-_BEARER_KV_VAL_RE = re.compile(
-    r"(?i)\b(bearer[ \t]*+[:=][ \t]*+)"
-    r"(?:\"[^\"\r\n]*+\"?|'[^'\r\n]*+'?|[^\s,;&]++)"
-)
+_AUTH_PREFIX_RE = re.compile(r"(?i)\bauthorization[ \t]*+:[ \t]*+")
+_AUTH_VALUE_RE = re.compile(r"(?i)(?:[a-z][a-z0-9_-]*+[ \t]++)?[^\s,;\"']++")
+_AUTH_SCHEME_VALUE_RE = re.compile(r"(?i)[a-z][a-z0-9_-]*+[ \t]++[^\s,;\"']++")
+_BEARER_PREFIX_RE = re.compile(r"(?i)\bbearer(?![ \t]*+[:=])[ \t]++")
+_BEARER_VALUE_RE = re.compile(r"[^\s,;\"']++")
+_BEARER_KV_PREFIX_RE = re.compile(r"(?i)\bbearer[ \t]*+[:=][ \t]*+")
 _JWT_RUN_RE = re.compile(r"[A-Za-z0-9_.-]+")
 _KNOWN_TOKEN_RES = (
     re.compile(r"github_pat_[A-Za-z0-9_]++"),
@@ -60,11 +59,12 @@ _KNOWN_TOKEN_RES = (
     re.compile(r"AIza[A-Za-z0-9_-]{16,}+"),
     re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
 )
-_KEY_VALUE_RE = re.compile(
-    r"(?i)\b(client_secret|api[_-]?key|token|secret|password)"
-    r"([ \t]*+[:=][ \t]*+)"
-    r"(?:\"[^\"\r\n]*+\"?|'[^'\r\n]*+'?|[^\s,;&]++)"
+_KEY_VALUE_PREFIX_RE = re.compile(
+    r"(?i)\b(?:client_secret|api[_-]?key|token|secret|password)[ \t]*+[:=][ \t]*+"
 )
+_KV_DQUOTE_VAL_RE = re.compile(r'"[^"\r\n]*+"?')
+_KV_SQUOTE_VAL_RE = re.compile(r"'[^'\r\n]*+'?")
+_KV_UNQUOTED_VAL_RE = re.compile(r"[^\s,;&]++")
 _MAX_AUTH_SOURCE_LEN = 64
 _MAX_CLIENT_ID_LEN = 128
 _MAX_AUDIT_ID_LEN = 256
@@ -72,50 +72,108 @@ _AUTH_SOURCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)
 _BEARER_KV_RE = re.compile(r"(?i)\bbearer[ \t]*+[:=]")
 
 
-def _redact_jwt_in_run(match: re.Match[str]) -> str:
-    run = match.group(0)
-    if "eyJ" not in run or run.count(".") < 2:
-        return run
-    segs = run.split(".")
-    n = len(segs)
-    out: list[str] = []
-    changed = False
-    i = 0
-    while i < n:
-        if i + 2 < n and len(segs[i + 1]) >= 4:
-            seg = segs[i]
-            pos = seg.find("eyJ")
-            if pos != -1 and len(seg) - pos >= 7:
-                out.append(seg[:pos] + "[REDACTED_TOKEN]")
-                changed = True
-                i += 3
-                continue
-        out.append(segs[i])
-        i += 1
-    return ".".join(out) if changed else run
-
-
-def _redact_jwt(text: str) -> str:
+def _iter_jwt_spans(text: str) -> Iterator[tuple[int, int]]:
     if "eyJ" not in text or text.count(".") < 2:
-        return text
-    return _JWT_RUN_RE.sub(_redact_jwt_in_run, text)
-
-
-def _contains_jwt(text: str) -> bool:
-    if "eyJ" not in text or text.count(".") < 2:
-        return False
+        return
     for match in _JWT_RUN_RE.finditer(text):
         run = match.group(0)
         if "eyJ" not in run or run.count(".") < 2:
             continue
         segs = run.split(".")
-        for i in range(len(segs) - 2):
-            if len(segs[i + 1]) >= 4:
+        n = len(segs)
+        offset = match.start()
+        i = 0
+        while i < n:
+            if i + 2 < n and len(segs[i + 1]) >= 4:
                 seg = segs[i]
                 pos = seg.find("eyJ")
                 if pos != -1 and len(seg) - pos >= 7:
-                    return True
-    return False
+                    seg_end = (
+                        offset
+                        + len(seg)
+                        + 1
+                        + len(segs[i + 1])
+                        + 1
+                        + len(segs[i + 2])
+                    )
+                    yield offset + pos, seg_end
+                    offset = seg_end + 1
+                    i += 3
+                    continue
+            offset += len(segs[i]) + 1
+            i += 1
+
+
+def _contains_jwt(text: str) -> bool:
+    return next(_iter_jwt_spans(text), None) is not None
+
+
+def _in_url_userinfo(
+    m_start: int, url_spans: list[tuple[int, int]], u_idx: int
+) -> tuple[bool, int]:
+    while u_idx < len(url_spans) and url_spans[u_idx][1] <= m_start:
+        u_idx += 1
+    if u_idx < len(url_spans) and url_spans[u_idx][0] <= m_start < url_spans[u_idx][1]:
+        return True, u_idx
+    return False, u_idx
+
+
+def _append_kv_spans(
+    text: str,
+    prefix_re: re.Pattern[str],
+    url_spans: list[tuple[int, int]],
+    spans: list[tuple[int, int, str]],
+) -> None:
+    u_idx = 0
+    cur_unquoted_end = 0
+    text_len = len(text)
+    for pm in prefix_re.finditer(text):
+        val_start = pm.end()
+        if val_start >= text_len:
+            continue
+        ch = text[val_start]
+        if ch == '"':
+            vm = _KV_DQUOTE_VAL_RE.match(text, val_start)
+            if vm is not None:
+                spans.append((vm.start(), vm.end(), "[REDACTED]"))
+            continue
+        if ch == "'":
+            vm = _KV_SQUOTE_VAL_RE.match(text, val_start)
+            if vm is not None:
+                spans.append((vm.start(), vm.end(), "[REDACTED]"))
+            continue
+        in_url, u_idx = _in_url_userinfo(pm.start(), url_spans, u_idx)
+        if in_url or val_start < cur_unquoted_end:
+            continue
+        vm = _KV_UNQUOTED_VAL_RE.match(text, val_start)
+        if vm is not None:
+            spans.append((vm.start(), vm.end(), "[REDACTED]"))
+            cur_unquoted_end = vm.end()
+
+
+def _append_auth_spans(
+    text: str,
+    url_spans: list[tuple[int, int]],
+    spans: list[tuple[int, int, str]],
+) -> None:
+    u_idx = 0
+    cur_unquoted_end = 0
+    text_len = len(text)
+    for pm in _AUTH_PREFIX_RE.finditer(text):
+        val_start = pm.end()
+        if val_start >= text_len:
+            continue
+        in_url, u_idx = _in_url_userinfo(pm.start(), url_spans, u_idx)
+        if in_url:
+            continue
+        if val_start < cur_unquoted_end:
+            vm = _AUTH_SCHEME_VALUE_RE.match(text, val_start)
+        else:
+            vm = _AUTH_VALUE_RE.match(text, val_start)
+        if vm is not None:
+            spans.append((vm.start(), vm.end(), "[REDACTED]"))
+            if vm.end() > cur_unquoted_end:
+                cur_unquoted_end = vm.end()
 
 
 def message_digest(message: str | None) -> tuple[str | None, int | None]:
@@ -126,18 +184,67 @@ def message_digest(message: str | None) -> tuple[str | None, int | None]:
 
 
 def _redact_reason_once(text: str) -> str:
-    """Apply a single linear redaction pass over a free-form audit reason."""
-    redacted = _COOKIE_HEADER_RE.sub(r"\1[REDACTED]", text)
-    redacted = _URL_CREDENTIALS_RE.sub(r"\1[REDACTED]@", redacted)
-    redacted = _BEARER_RE.sub(r"\1[REDACTED]", redacted)
-    if ":" in redacted or "=" in redacted:
-        redacted = _BEARER_KV_VAL_RE.sub(r"\1[REDACTED]", redacted)
-    redacted = _AUTHORIZATION_RE.sub(r"\1[REDACTED]", redacted)
+    """Apply a single linear simultaneous-span redaction pass over a free-form audit reason."""
+    spans: list[tuple[int, int, str]] = []
+    url_spans: list[tuple[int, int]] = []
+
+    if ":" in text or "=" in text:
+        for match in _COOKIE_HEADER_RE.finditer(text):
+            spans.append((match.end(1), match.end(0), "[REDACTED]"))
+
+    if "://" in text and "@" in text:
+        for match in _URL_CREDENTIALS_RE.finditer(text):
+            start = match.end(1)
+            end = match.end(0) - 1
+            url_spans.append((start, end))
+            spans.append((start, end, "[REDACTED]"))
+
+    if ":" in text:
+        _append_auth_spans(text, url_spans, spans)
+
+    for pm in _BEARER_PREFIX_RE.finditer(text):
+        vm = _BEARER_VALUE_RE.match(text, pm.end())
+        if vm is not None:
+            spans.append((vm.start(), vm.end(), "[REDACTED]"))
+
+    if ":" in text or "=" in text:
+        _append_kv_spans(text, _BEARER_KV_PREFIX_RE, url_spans, spans)
+        _append_kv_spans(text, _KEY_VALUE_PREFIX_RE, url_spans, spans)
+
     for pattern in _KNOWN_TOKEN_RES:
-        redacted = pattern.sub("[REDACTED_TOKEN]", redacted)
-    redacted = _redact_jwt(redacted)
-    redacted = _KEY_VALUE_RE.sub(r"\1\2[REDACTED]", redacted)
-    return redacted
+        for match in pattern.finditer(text):
+            spans.append((match.start(), match.end(), "[REDACTED_TOKEN]"))
+
+    for start, end in _iter_jwt_spans(text):
+        spans.append((start, end, "[REDACTED_TOKEN]"))
+
+    if not spans:
+        return text
+
+    spans.sort(key=lambda item: (item[0], -item[1]))
+    merged: list[tuple[int, int, str]] = []
+    cur_start, cur_end, cur_repl = spans[0]
+    for start, end, repl in spans[1:]:
+        if start < cur_end:
+            if end > cur_end:
+                cur_end = end
+            if repl == "[REDACTED]":
+                cur_repl = "[REDACTED]"
+        else:
+            merged.append((cur_start, cur_end, cur_repl))
+            cur_start, cur_end, cur_repl = start, end, repl
+    merged.append((cur_start, cur_end, cur_repl))
+
+    parts: list[str] = []
+    pos = 0
+    for start, end, repl in merged:
+        if start > pos:
+            parts.append(text[pos:start])
+        parts.append(repl)
+        pos = end
+    if pos < len(text):
+        parts.append(text[pos:])
+    return "".join(parts)
 
 
 def redact_reason(text: str) -> str:

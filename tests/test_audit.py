@@ -6,6 +6,7 @@ import logging
 import multiprocessing
 import os
 import stat
+import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -900,6 +901,38 @@ def test_redact_reason_composite_bearer_kv_and_identity_errors(tmp_path: Path) -
             "AKIA1234567890123456bearer:secret999",
             ("AKIA1234567890123456", "secret999"),
         ),
+        ("Bearer Authorization: Basic dXNlcjpwYXNz", ("dXNlcjpwYXNz",)),
+        ("Bearer: Authorization: Basic dXNlcjpwYXNz", ("dXNlcjpwYXNz",)),
+        ("upstream rejected Bearer Authorization: SECRET123", ("SECRET123",)),
+        ("Bearer token: SECRET123", ("SECRET123",)),
+        ("Bearer: token: SECRET123", ("SECRET123",)),
+        ("Bearer password=SECRET123", ("SECRET123",)),
+        ("Authorization: token=SECRET123", ("SECRET123",)),
+        ("Cookie: session=abc; Bearer :SECRET123", ("session=abc", "SECRET123")),
+        ("token=https://user:SECRET123@example.com", ("SECRET123",)),
+        ("Bearer https://user:SECRET123@example.com", ("SECRET123",)),
+        ("Bearer: Bearer= SECRET123", ("SECRET123",)),
+        ("token: secret= SECRET123", ("SECRET123",)),
+        ("Authorization: Authorization: Basic SECRET123", ("SECRET123",)),
+        ("Authorization: Basic Authorization:Basic SECRET123", ("SECRET123",)),
+        ("Bearer Bearer SECRET123", ("SECRET123",)),
+        ('https://password="foo@example.com SECRET123"', ("foo@example.com", "SECRET123")),
+        ('https://bearer:"foo@example.com SECRET123"', ("foo@example.com", "SECRET123")),
+        ("https://cookie:a@example.com; session=SECRET123", ("SECRET123",)),
+        (
+            "https://token=foo@example.com/path?password=SECRET123",
+            ("token=foo", "SECRET123"),
+        ),
+    )
+
+    assert redact_reason("Bearer Authorization: Basic dXNlcjpwYXNz") == (
+        "Bearer [REDACTED] [REDACTED]"
+    )
+    assert redact_reason("Bearer: Authorization: Basic dXNlcjpwYXNz") == (
+        "Bearer: [REDACTED] [REDACTED]"
+    )
+    assert redact_reason("https://token=foo@example.com/path?password=SECRET123") == (
+        "https://[REDACTED]@example.com/path?password=[REDACTED]"
     )
 
     logger_instance = AuditLogger(tmp_path / "state-composite-bearer")
@@ -947,7 +980,7 @@ def test_redact_reason_composite_bearer_kv_and_identity_errors(tmp_path: Path) -
 
 
 def test_linear_jwt_redaction_edge_cases_and_large_adversarial_inputs() -> None:
-    from t3_dispatcher.audit import contains_secret_pattern
+    from t3_dispatcher.audit import contains_secret_pattern, is_safe_logical_client_id
 
     jwt_1 = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig1"
     jwt_2 = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIyIn0.sig2"
@@ -955,6 +988,7 @@ def test_linear_jwt_redaction_edge_cases_and_large_adversarial_inputs() -> None:
 
     positive_cases = (
         ("c.eyJaaaa.eyJbbbb.sig", "c.[REDACTED_TOKEN]", ("eyJaaaa", "eyJbbbb")),
+        ("eyJaaaa.bbbb.sig", "[REDACTED_TOKEN]", ("eyJaaaa", "bbbb", "sig")),
         (
             f"bot_{jwt_1}",
             "bot_[REDACTED_TOKEN]",
@@ -999,22 +1033,88 @@ def test_linear_jwt_redaction_edge_cases_and_large_adversarial_inputs() -> None:
         for secret in forbidden:
             assert secret not in once
 
-    # Header shorter than 7 chars ("eyJ" + 3 chars) is not a JWT.
-    false_jwt = "eyJaaa.eyJbbbb.sig"
-    assert contains_secret_pattern(false_jwt) is False
-    assert redact_reason(false_jwt) == false_jwt
+    assert is_safe_logical_client_id("eyJaaaa.bbbb.sig") is False
 
-    adversarial_inputs = (
-        "eyJaaaa" * 9_362,
-        "eyJ" * 21_845,
-        "eyJaaaa." + ("eyJaaaa" * 9_360),
-        "eyJaaa." * 9_360,
+    # Header shorter than 7 chars ("eyJ" + 3 chars) or 2nd segment shorter than 4 chars is not a JWT.
+    for false_jwt in ("eyJaaa.eyJbbbb.sig", "eyJaaaa.bbb.sig"):
+        assert contains_secret_pattern(false_jwt) is False
+        assert redact_reason(false_jwt) == false_jwt
+        assert is_safe_logical_client_id(false_jwt) is True
+
+    def _median_process_ns(fn: Any, payload: str, rounds: int = 5) -> float:
+        fn(payload)
+        samples: list[int] = []
+        for _ in range(rounds):
+            t0 = time.process_time_ns()
+            fn(payload)
+            samples.append(time.process_time_ns() - t0)
+        return float(statistics.median(samples))
+
+    builders = (
+        ("eyJaaaa*", lambda n: "eyJaaaa" * (n // 7)),
+        ("eyJ*", lambda n: "eyJ" * (n // 3)),
+        ("eyJaaaa.+eyJaaaa*", lambda n: "eyJaaaa." + ("eyJaaaa" * ((n - 8) // 7))),
+        ("eyJaaa.*", lambda n: "eyJaaa." * (n // 7)),
     )
-    for adv in adversarial_inputs:
-        t0 = time.process_time()
-        redacted = redact_reason(adv)
-        detected = contains_secret_pattern(adv)
-        elapsed = time.process_time() - t0
-        assert redacted == adv
-        assert detected is False
-        assert elapsed < 0.5, f"Non-linear JWT scan took {elapsed:.3f}s for len={len(adv)}"
+    for label, build in builders:
+        in_16k = build(16_384)
+        in_64k = build(65_536)
+        assert redact_reason(in_64k) == in_64k
+        assert contains_secret_pattern(in_64k) is False
+
+        for fn_name, fn in (
+            ("redact_reason", redact_reason),
+            ("contains_secret_pattern", contains_secret_pattern),
+        ):
+            med_16k = _median_process_ns(fn, in_16k)
+            med_64k = _median_process_ns(fn, in_64k)
+            elapsed_64k_s = med_64k / 1e9
+            ratio_64k_16k = med_64k / max(med_16k, 1.0)
+            assert elapsed_64k_s < 0.5, (
+                f"{fn_name} took {elapsed_64k_s:.3f}s for 64 KiB {label}"
+            )
+            assert ratio_64k_16k < 8.0, (
+                f"{fn_name} scaled super-linearly ({ratio_64k_16k:.2f}x for 4x size) on {label}"
+            )
+
+
+def test_redact_reason_cross_pattern_cartesian_product_has_zero_leaks() -> None:
+    from t3_dispatcher.audit import contains_secret_pattern
+
+    kv_prefixes = (
+        "Bearer:",
+        "Bearer=",
+        "token:",
+        "secret=",
+        "password=",
+        "api_key:",
+        "client_secret:",
+    )
+    first_forms: list[str] = ["Bearer ", "Authorization: Basic "]
+    for prefix in ("Authorization:", *kv_prefixes):
+        first_forms.append(prefix)
+        first_forms.append(f"{prefix} ")
+
+    second_forms: list[str] = [
+        "Bearer SECRET123",
+        "Authorization:SECRET123",
+        "Authorization: SECRET123",
+        "Authorization:Basic SECRET123",
+        "Authorization: Basic SECRET123",
+    ]
+    for prefix in kv_prefixes:
+        for sep in ("", " "):
+            for val in ("SECRET123", '"my SECRET123"', "'my SECRET123'"):
+                second_forms.append(f"{prefix}{sep}{val}")
+
+    checked = 0
+    for p_i in first_forms:
+        for p_j in second_forms:
+            raw = f"{p_i}{p_j}"
+            out = redact_reason(raw)
+            assert contains_secret_pattern(raw) is True, f"missed detection for {raw!r}"
+            assert "SECRET123" not in out, f"leaked SECRET123 from {raw!r} -> {out!r}"
+            assert redact_reason(out) == out, f"non-idempotent for {raw!r} -> {out!r}"
+            checked += 1
+
+    assert checked == len(first_forms) * len(second_forms)
