@@ -18,7 +18,7 @@ Any MCP-compatible AI assistant, orchestrator, or automation agent can connect o
   - Uses FastMCP's native `GitHubProvider` (OAuth 2.1 + PKCE + Dynamic Client Registration / CIMD) restricted to `T3_DISPATCHER_ALLOWED_GITHUB_USERS` (fail-closed).
   - Registration is **closed by default** (`T3_DISPATCHER_ALLOW_REGISTER=false`). Open it briefly while pairing a new MCP client, then close it again; registered clients and signing keys persist in `T3_DISPATCHER_STATE_DIR`.
 - **Optional static Bearer tokens & per-client policies:** supports mode-`0600` SHA-256 token files (`<client_id>:<sha256_hex>`) alongside or instead of GitHub OAuth for private/tailnet bots, plus optional fail-closed per-`client_id` authorization via `T3_DISPATCHER_CLIENT_POLICIES_FILE` (mode `0600` or `0400`, schema `version: 1`, default-deny for unlisted `bearer` clients, while `github_oauth` keeps global `ScopePolicy`).
-- **Secret-free audit log:** append-only JSONL in `$T3_DISPATCHER_STATE_DIR/audit.jsonl` (mode `0600`) recording timestamps, actor, tool, project/thread IDs, decision, latency, and message SHA-256 (never tokens or raw message bodies).
+- **Secret-free audit log:** append-only JSONL in `$T3_DISPATCHER_STATE_DIR/audit.jsonl` (mode `0600`) recording timestamps, actor, tool, logical `client_id`, optional `auth_source` (`github_oauth` or `static_bearer` in hybrid `MultiAuth` mode, omitted in single-provider/`none` modes), project/thread IDs (omitted on authorization denials before project approval), decision, latency, and message SHA-256 (never tokens or raw message bodies).
 
 ## Quick Start
 
@@ -91,6 +91,7 @@ To restrict static Bearer clients to specific T3 project IDs across all 6 MCP to
 - **Default-deny for `bearer`:** when configured, any Bearer `client_id` absent from `clients` is denied fail-closed before touching T3 state or `idempotency.jsonl`. `client_id` matching is case-sensitive, `allowed_project_ids: []` revokes all projects, and `allow_create_project` defaults to `false`.
 - **Intersection only:** per-client policies only narrow `ScopePolicy` (`T3_DISPATCHER_ALLOWED_ROOT` / `T3_DISPATCHER_DENY_PATTERNS`) and never widen it.
 - **`github_oauth` unchanged:** authenticated `github_oauth` users keep global `ScopePolicy`.
+- **Hybrid `MultiAuth` stability & isolation:** when both GitHub OAuth and static Bearer tokens are enabled, `t3-dispatcher` assigns explicit, stable `MultiAuth` source IDs (`github_oauth` and `static_bearer`) so `client_policies.json` matches logical Bearer `client_id`s, `idempotency.jsonl` scopes stay isolated cross-source and invariant across `T3_DISPATCHER_PUBLIC_URL` changes, and `audit.jsonl` records the logical `client_id` together with `auth_source`.
 - **Startup-only & auth required:** the policy file is loaded once at startup (restart `t3-dispatcher` after editing) and cannot be combined with `T3_DISPATCHER_INSECURE_NO_AUTH=true`.
 - **`.env` quoting (`T3_DISPATCHER_ENV_FILE`):** `python-dotenv` strips unquoted leading/trailing whitespace, so paths with trailing spaces must be wrapped in double quotes (for example `T3_DISPATCHER_CLIENT_POLICIES_FILE="/path/policies.json "`); unquoted whitespace-only values are parsed as empty, whereas quoted whitespace-only values (`"   "`) are rejected at startup.
 

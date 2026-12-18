@@ -60,6 +60,11 @@ _KEY_VALUE_RE = re.compile(
     r"([ \t]*+[:=][ \t]*+)"
     r"(?:\"[^\"\r\n]*+\"?|'[^'\r\n]*+'?|[^\s,;&]++)"
 )
+_MAX_AUTH_SOURCE_LEN = 64
+_MAX_CLIENT_ID_LEN = 128
+_AUTH_SOURCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)
+_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
+_BEARER_KV_RE = re.compile(r"(?i)\bbearer[ \t]*+[:=]")
 
 
 def message_digest(message: str | None) -> tuple[str | None, int | None]:
@@ -90,6 +95,41 @@ def redact_reason(text: str) -> str:
             return cur
         cur = nxt
     return "[REDACTED]"
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def contains_secret_pattern(value: str) -> bool:
+    return (
+        redact_reason(value) != value
+        or _JWT_RE.search(value) is not None
+        or _BEARER_KV_RE.search(value) is not None
+    )
+
+
+def is_safe_logical_client_id(value: object) -> bool:
+    if not isinstance(value, str) or not value or len(value) > _MAX_CLIENT_ID_LEN:
+        return False
+    if _has_control_chars(value) or any(ch.isspace() for ch in value):
+        return False
+    return not contains_secret_pattern(value)
+
+
+def _sanitize_auth_source(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("auth_source must be a string or None")
+    if (
+        not value
+        or _has_control_chars(value)
+        or len(value) > _MAX_AUTH_SOURCE_LEN
+        or _AUTH_SOURCE_RE.fullmatch(value) is None
+    ):
+        raise ValueError("auth_source must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    if contains_secret_pattern(value):
+        raise ValueError("auth_source must not contain credentials or tokens")
+    return value
 
 
 class AuditPostExecutionError(RuntimeError):
@@ -221,6 +261,7 @@ class AuditLogger:
         decision: str,
         duration_ms: int,
         client_id: str | None = None,
+        auth_source: str | None = None,
         project_id: str | None = None,
         thread_id: str | None = None,
         provider: str | None = None,
@@ -237,8 +278,10 @@ class AuditLogger:
             "decision": decision,
             "duration_ms": duration_ms,
         }
-        if client_id is not None:
+        if client_id is not None and is_safe_logical_client_id(client_id):
             entry["client_id"] = client_id
+        if auth_source is not None:
+            entry["auth_source"] = _sanitize_auth_source(auth_source)
         if project_id is not None:
             entry["project_id"] = project_id
         if thread_id is not None:

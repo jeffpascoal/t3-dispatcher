@@ -1591,3 +1591,277 @@ def test_redact_free_text_metadata_tokens_sanitizes_nested_title_containers_with
     ):
         assert secret not in serialized
     assert "task-1234567890abcdef" in serialized
+
+
+@pytest.mark.asyncio
+async def test_multiauth_idempotency_scope_stable_across_public_url_and_isolated_cross_source(
+    tmp_path: Path,
+) -> None:
+    """Bloco RED (S5): vinculado a build_auth_provider(settings) + MultiAuth real + t3_start_thread."""
+    import httpx
+    from fastmcp.server.auth import AccessToken, MultiAuth
+    from starlette.middleware import Middleware
+
+    from t3_dispatcher.audit import AuditLogger
+    from t3_dispatcher.auth import (
+        RegistrationGateMiddleware,
+        build_auth_provider,
+        hash_token,
+    )
+    from t3_dispatcher.config import Settings
+    from t3_dispatcher.server import create_mcp_server
+    from t3_dispatcher.t3_client import ProjectInfo
+
+    allowed_dir = tmp_path / "allowed"
+    (allowed_dir / "proj-a").mkdir(parents=True)
+
+    tok_aquiles = "tok_s5_aquiles_secret_111"
+    tok_bearer_42 = "tok_s5_bearer42_secret_222"
+    tok_oauth_42 = "tok_s5_oauth42_secret_333"
+    tokens_file = tmp_path / "tokens.sha256"
+    tokens_file.write_text(
+        f"aquiles:{hash_token(tok_aquiles)}\n"
+        f"42:{hash_token(tok_bearer_42)}\n",
+        encoding="utf-8",
+    )
+    os.chmod(tokens_file, 0o600)
+
+    policies_file = tmp_path / "policies.json"
+    policies_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "clients": {
+                    "aquiles": {
+                        "allowed_project_ids": ["p-1"],
+                        "allow_create_project": False,
+                    },
+                    "42": {
+                        "allowed_project_ids": ["p-1"],
+                        "allow_create_project": False,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(policies_file, 0o600)
+
+    base_env = {
+        "T3_DISPATCHER_ALLOWED_ROOT": str(allowed_dir),
+        "T3_DISPATCHER_GITHUB_CLIENT_ID": "gh-cid",
+        "T3_DISPATCHER_GITHUB_CLIENT_SECRET": "gh-csecret",
+        "T3_DISPATCHER_ALLOWED_GITHUB_USERS": "42",
+        "T3_DISPATCHER_ALLOW_REGISTER": "false",
+        "T3_DISPATCHER_BEARER_TOKENS_FILE": str(tokens_file),
+        "T3_DISPATCHER_CLIENT_POLICIES_FILE": str(policies_file),
+    }
+    settings_a = Settings.from_env(
+        {
+            **base_env,
+            "T3_DISPATCHER_STATE_DIR": str(tmp_path / "state-a"),
+            "T3_DISPATCHER_PUBLIC_URL": "https://a.example.ts.net",
+        }
+    )
+    settings_b = Settings.from_env(
+        {
+            **base_env,
+            "T3_DISPATCHER_STATE_DIR": str(tmp_path / "state-b"),
+            "T3_DISPATCHER_PUBLIC_URL": "https://b.example.ts.net",
+        }
+    )
+
+    auth_a = build_auth_provider(settings_a)
+    auth_b = build_auth_provider(settings_b)
+    assert isinstance(auth_a, MultiAuth)
+    assert isinstance(auth_b, MultiAuth)
+
+    async def fake_oauth_verify(tok: str) -> AccessToken | None:
+        if tok != tok_oauth_42:
+            return None
+        return AccessToken(
+            token=tok,
+            client_id="42",
+            scopes=["user"],
+            subject="42",
+            claims={"sub": "42", "login": "42"},
+        )
+
+    assert auth_a.server is not None
+    assert auth_b.server is not None
+    auth_a.server.verify_token = fake_oauth_verify
+    auth_b.server.verify_token = fake_oauth_verify
+
+    oauth_a = await auth_a.verify_token(tok_oauth_42)
+    oauth_b = await auth_b.verify_token(tok_oauth_42)
+    bearer_a = await auth_a.verify_token(tok_bearer_42)
+    bearer_b = await auth_b.verify_token(tok_bearer_42)
+    assert oauth_a is not None and oauth_b is not None
+    assert bearer_a is not None and bearer_b is not None
+
+    assert json.loads(oauth_a.client_id)[0] == "github_oauth"
+    assert json.loads(bearer_a.client_id)[0] == "static_bearer"
+    assert not oauth_a.client_id.startswith('["configured:')
+    assert not bearer_a.client_id.startswith('["configured:')
+
+    scope_oauth_a = build_idempotency_scope(client_id=oauth_a.client_id, actor="42")
+    scope_oauth_b = build_idempotency_scope(client_id=oauth_b.client_id, actor="42")
+    scope_bearer_a = build_idempotency_scope(client_id=bearer_a.client_id, actor="42")
+    scope_bearer_b = build_idempotency_scope(client_id=bearer_b.client_id, actor="42")
+
+    assert scope_oauth_a == scope_oauth_b
+    assert scope_bearer_a == scope_bearer_b
+    assert scope_oauth_a != scope_bearer_a
+
+    # End-to-end via HTTP/ASGI /mcp: aquiles allowed in t3_start_thread with idempotency_key
+    class _MinimalClient:
+        def __init__(self) -> None:
+            self.projects = [ProjectInfo("p-1", "Proj A", str(allowed_dir / "proj-a"))]
+            self.started: list[tuple[str, str]] = []
+
+        def find_project_by_id(self, pid: str, include_archived: bool = True) -> ProjectInfo | None:
+            return next((p for p in self.projects if p.project_id == pid), None)
+
+        async def start_thread(self, pid: str, message: str, **_kw: Any) -> dict[str, Any]:
+            self.started.append((pid, message))
+            return {"threadId": f"th-{len(self.started)}", "projectId": pid, "status": "idle"}
+
+    fake_client = _MinimalClient()
+    state_http = tmp_path / "state-http"
+    settings_http = Settings.from_env(
+        {
+            **base_env,
+            "T3_DISPATCHER_STATE_DIR": str(state_http),
+            "T3_DISPATCHER_PUBLIC_URL": "https://a.example.ts.net",
+        }
+    )
+    audit = AuditLogger(state_http)
+    store = IdempotencyStore(state_http)
+    mcp = create_mcp_server(
+        settings_http,
+        t3_client=fake_client,  # type: ignore[arg-type]
+        audit_logger=audit,
+        idempotency_store=store,
+    )
+    assert isinstance(mcp.auth, MultiAuth)
+    assert mcp.auth.server is not None
+    mcp.auth.server.verify_token = fake_oauth_verify
+    app = mcp.http_app(
+        path="/mcp",
+        middleware=[
+            Middleware(RegistrationGateMiddleware, allow_register=settings_http.allow_register)
+        ],
+    )
+
+    async def _call_start(http: httpx.AsyncClient, token: str, key: str) -> tuple[int, dict[str, Any]]:
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json, text/event-stream",
+        }
+        init = await http.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "s5", "version": "1"},
+                },
+            },
+        )
+        assert init.status_code == 200
+        sid = init.headers.get("mcp-session-id")
+        if sid:
+            headers["mcp-session-id"] = sid
+        res = await http.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "t3_start_thread",
+                    "arguments": {
+                        "project_id": "p-1",
+                        "message": "hello-idem",
+                        "idempotency_key": key,
+                    },
+                },
+            },
+        )
+        payload: dict[str, Any] = {}
+        for line in res.text.splitlines():
+            s = line.strip()
+            if s.startswith("data:"):
+                s = s[5:].strip()
+            if s.startswith("{"):
+                payload = json.loads(s)
+        return res.status_code, payload
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            code_aq, res_aq = await _call_start(http, tok_aquiles, "aq-idem-1")
+            assert code_aq == 200
+            assert not res_aq.get("result", {}).get("isError", False), res_aq
+            assert res_aq["result"]["structuredContent"]["threadId"] == "th-1"
+
+            # Same key across OAuth(42) and Bearer(42) creates distinct threads
+            code_oa, res_oa = await _call_start(http, tok_oauth_42, "shared-42-key")
+            assert code_oa == 200 and not res_oa.get("result", {}).get("isError", False)
+            tid_oa = res_oa["result"]["structuredContent"]["threadId"]
+
+            code_br, res_br = await _call_start(http, tok_bearer_42, "shared-42-key")
+            assert code_br == 200 and not res_br.get("result", {}).get("isError", False)
+            tid_br = res_br["result"]["structuredContent"]["threadId"]
+
+            assert tid_oa != tid_br
+            assert len(fake_client.started) == 3
+
+
+@pytest.mark.asyncio
+async def test_multiauth_idempotency_two_named_bearer_verifiers_do_not_collide(
+    tmp_path: Path,
+) -> None:
+    """Bloco de Caracterizacao / Invariante (S5): dois verifiers Bearer nomeados com mesmo client_id."""
+    from fastmcp.server.auth import MultiAuth
+
+    from t3_dispatcher.auth import StaticBearerTokenVerifier, hash_token
+
+    tok_a = "tok_verifier_a_42_secret"
+    tok_b = "tok_verifier_b_42_secret"
+    file_a = tmp_path / "tokens_a.sha256"
+    file_b = tmp_path / "tokens_b.sha256"
+    file_a.write_text(f"42:{hash_token(tok_a)}\n", encoding="utf-8")
+    file_b.write_text(f"42:{hash_token(tok_b)}\n", encoding="utf-8")
+    os.chmod(file_a, 0o600)
+    os.chmod(file_b, 0o600)
+
+    multi = MultiAuth(
+        verifiers={
+            "bearer_a": StaticBearerTokenVerifier(file_a),
+            "bearer_b": StaticBearerTokenVerifier(file_b),
+        }
+    )
+    access_a = await multi.verify_token(tok_a)
+    access_b = await multi.verify_token(tok_b)
+    assert access_a is not None and access_b is not None
+    assert access_a.original_client_id == "42"
+    assert access_b.original_client_id == "42"
+    assert access_a.client_id != access_b.client_id
+
+    scope_a = build_idempotency_scope(client_id=access_a.client_id, actor="42")
+    scope_b = build_idempotency_scope(client_id=access_b.client_id, actor="42")
+    assert scope_a != scope_b
+
+    store = IdempotencyStore(tmp_path / "state")
+    fp = compute_start_thread_fingerprint(project_id="p-1", message="same payload")
+    store.record(scope_a, "shared-key", "p-1", fp, {"threadId": "th-from-a"})
+    assert store.lookup(scope_b, "shared-key", fp) is None
+    store.record(scope_b, "shared-key", "p-1", fp, {"threadId": "th-from-b"})
+    assert store.lookup(scope_a, "shared-key", fp) == {"threadId": "th-from-a"}
+    assert store.lookup(scope_b, "shared-key", fp) == {"threadId": "th-from-b"}

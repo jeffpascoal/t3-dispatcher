@@ -582,3 +582,160 @@ def test_record_client_id_included_when_provided_and_omitted_when_none(
     assert stored[2]["client_id"] == "aquiles"
     assert len(caplog.records) == 3
     assert json.loads(caplog.records[2].getMessage())["client_id"] == "aquiles"
+
+
+def test_record_auth_source_included_when_valid_and_omitted_when_none(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    logger_instance = AuditLogger(tmp_path / "state-auth-source")
+
+    with caplog.at_level(logging.INFO, logger="t3_dispatcher.audit"):
+        omitted = logger_instance.record(
+            tool="t3_list_projects",
+            actor="aquiles",
+            auth_method="bearer",
+            client_id="aquiles",
+            decision="allow",
+            duration_ms=2,
+        )
+        explicit_none = logger_instance.record(
+            tool="t3_list_projects",
+            actor="aquiles",
+            auth_method="bearer",
+            client_id="aquiles",
+            auth_source=None,
+            decision="allow",
+            duration_ms=2,
+        )
+        bearer_src = logger_instance.record(
+            tool="t3_list_projects",
+            actor="aquiles",
+            auth_method="bearer",
+            client_id="aquiles",
+            auth_source="static_bearer",
+            decision="allow",
+            duration_ms=3,
+        )
+        oauth_src = logger_instance.record(
+            tool="t3_list_projects",
+            actor="jeff",
+            auth_method="github_oauth",
+            client_id="42",
+            auth_source="github_oauth",
+            decision="allow",
+            duration_ms=4,
+        )
+
+    assert "auth_source" not in omitted
+    assert "auth_source" not in explicit_none
+    assert bearer_src["auth_source"] == "static_bearer"
+    assert oauth_src["auth_source"] == "github_oauth"
+
+    stored = [
+        json.loads(line)
+        for line in logger_instance.path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(stored) == 4
+    assert "auth_source" not in stored[0]
+    assert "auth_source" not in stored[1]
+    assert stored[2]["auth_source"] == "static_bearer"
+    assert stored[3]["auth_source"] == "github_oauth"
+    assert len(caplog.records) == 4
+    assert json.loads(caplog.records[2].getMessage())["auth_source"] == "static_bearer"
+    assert json.loads(caplog.records[3].getMessage())["auth_source"] == "github_oauth"
+
+
+@pytest.mark.parametrize(
+    "bad_auth_source",
+    [
+        "",
+        "   ",
+        "bad\nline",
+        "bad\rline",
+        "a" * 65,
+        "bad:colon",
+        "ghp_1234567890abcdef",
+        "Bearer secret123",
+        "Bearer:secret123",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+        123,
+    ],
+)
+def test_record_auth_source_rejects_invalid_and_secret_values(
+    tmp_path: Path, bad_auth_source: Any
+) -> None:
+    logger_instance = AuditLogger(tmp_path / "state-bad-auth-source")
+    with pytest.raises(ValueError):
+        logger_instance.record(
+            tool="t3_list_projects",
+            actor="invalid-identity",
+            auth_method="invalid_multiauth",
+            auth_source=bad_auth_source,
+            decision="deny",
+            duration_ms=1,
+        )
+    assert not logger_instance.path.exists()
+
+
+def test_record_client_id_redaction_preserves_safe_ids_and_omits_unsafe_or_secret_values(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    logger_instance = AuditLogger(tmp_path / "state-client-id-redaction")
+    unsafe_values = (
+        "Bearer secret123",
+        "Bearer:secret456",
+        "ghp_1234567890abcdef",
+        "sk-ant-api03-abcdef123456",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+        "bad\nline",
+        "ops team",
+    )
+
+    with caplog.at_level(logging.INFO, logger="t3_dispatcher.audit"):
+        ok_a = logger_instance.record(
+            tool="t3_list_projects",
+            actor="aquiles",
+            auth_method="bearer",
+            client_id="aquiles",
+            decision="allow",
+            duration_ms=1,
+        )
+        ok_b = logger_instance.record(
+            tool="t3_list_projects",
+            actor="jeff",
+            auth_method="github_oauth",
+            client_id="42",
+            decision="allow",
+            duration_ms=1,
+        )
+        unsafe_entries = [
+            logger_instance.record(
+                tool="t3_list_projects",
+                actor="invalid-identity",
+                auth_method="invalid_multiauth",
+                client_id=bad_cid,
+                decision="deny",
+                duration_ms=1,
+            )
+            for bad_cid in unsafe_values
+        ]
+
+    assert ok_a["client_id"] == "aquiles"
+    assert ok_b["client_id"] == "42"
+    for entry in unsafe_entries:
+        assert "client_id" not in entry
+
+    file_text = logger_instance.path.read_text(encoding="utf-8")
+    log_text = "\n".join(r.getMessage() for r in caplog.records)
+    for text in (file_text, log_text):
+        for secret in (
+            "secret123",
+            "secret456",
+            "ghp_1234567890abcdef",
+            "sk-ant-api03-abcdef123456",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "bad\\nline",
+            "ops team",
+        ):
+            assert secret not in text

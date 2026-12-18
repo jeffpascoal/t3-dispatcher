@@ -22,6 +22,9 @@ from .config import Settings
 
 logger = logging.getLogger("t3_dispatcher.auth")
 
+GITHUB_OAUTH_SOURCE_ID = "github_oauth"
+STATIC_BEARER_SOURCE_ID = "static_bearer"
+
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -272,7 +275,8 @@ def build_auth_provider(settings: Settings) -> AuthProvider | TokenVerifier | No
     if github_provider is not None and bearer_verifier is not None:
         return MultiAuth(
             server=github_provider,
-            verifiers=[bearer_verifier],
+            server_source_id=GITHUB_OAUTH_SOURCE_ID,
+            verifiers={STATIC_BEARER_SOURCE_ID: bearer_verifier},
             base_url=settings.public_url,
         )
     if github_provider is not None:
