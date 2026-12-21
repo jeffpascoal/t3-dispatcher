@@ -1,0 +1,541 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PYTHONDONTWRITEBYTECODE=1
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+MODE="local"
+DIFF_RANGE=""
+DIFF_RANGE_SET=0
+BARRIERS=()
+TMP_PATHS=()
+
+cleanup() {
+  local p
+  for p in "${TMP_PATHS[@]:-}"; do
+    if [ -n "$p" ] && [ -e "$p" ]; then
+      rm -rf -- "$p"
+    fi
+  done
+}
+trap cleanup EXIT
+
+add_barrier() {
+  local msg="$1"
+  BARRIERS+=("$msg")
+  echo "BARRIER: $msg"
+}
+
+fail_usage() {
+  echo "verify-t3-dispatcher: error: $1" >&2
+  exit 2
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --mode)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then fail_usage "--mode requires local or ci"; fi
+      MODE="$2"
+      shift 2
+      ;;
+    --mode=*)
+      MODE="${1#--mode=}"
+      if [ -z "$MODE" ]; then fail_usage "--mode requires local or ci"; fi
+      shift
+      ;;
+    --diff-range)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then fail_usage "--diff-range requires <BASE..HEAD>"; fi
+      case "$2" in -*) fail_usage "invalid value for --diff-range: $2" ;; esac
+      DIFF_RANGE="$2"
+      DIFF_RANGE_SET=1
+      shift 2
+      ;;
+    --diff-range=*)
+      DIFF_RANGE="${1#--diff-range=}"
+      if [ -z "$DIFF_RANGE" ]; then fail_usage "--diff-range requires <BASE..HEAD>"; fi
+      case "$DIFF_RANGE" in -*) fail_usage "invalid value for --diff-range: $DIFF_RANGE" ;; esac
+      DIFF_RANGE_SET=1
+      shift
+      ;;
+    *)
+      fail_usage "unknown flag: $1"
+      ;;
+  esac
+done
+
+case "$MODE" in
+  local|ci) ;;
+  *) fail_usage "invalid mode: $MODE (expected local or ci)" ;;
+esac
+
+DIFF_RANGE_RE='^[0-9A-Za-z._/][0-9A-Za-z._/@~^-]*\.\.\.?[0-9A-Za-z._/][0-9A-Za-z._/@~^-]*$'
+if [ "$DIFF_RANGE_SET" -eq 1 ] && ! [[ "$DIFF_RANGE" =~ $DIFF_RANGE_RE ]]; then
+  fail_usage "invalid value for --diff-range: $DIFF_RANGE"
+fi
+
+if [ "$MODE" = "ci" ] && [ "$DIFF_RANGE_SET" -eq 0 ]; then
+  fail_usage "--diff-range is required in --mode ci"
+fi
+
+resolve_python() {
+  if [ -n "${PYTHON_BIN:-}" ] && [ -x "$PYTHON_BIN" ]; then
+    printf '%s\n' "$PYTHON_BIN"
+    return 0
+  fi
+  if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+    printf '%s\n' "$REPO_ROOT/.venv/bin/python"
+    return 0
+  fi
+  local common_git_dir=""
+  if common_git_dir="$(git rev-parse --git-common-dir 2>/dev/null)" && [ -n "$common_git_dir" ]; then
+    local common_root=""
+    if common_root="$(cd "$common_git_dir/.." 2>/dev/null && pwd)" && [ -x "$common_root/.venv/bin/python" ]; then
+      printf '%s\n' "$common_root/.venv/bin/python"
+      return 0
+    fi
+  fi
+  command -v python3
+}
+
+PY_BIN=""
+if ! PY_BIN="$(resolve_python)" || [ -z "$PY_BIN" ] || [ ! -x "$PY_BIN" ]; then
+  echo "verify-t3-dispatcher: error: no executable Python interpreter found" >&2
+  exit 1
+fi
+
+FLOOR_GUARD="scripts/quality/floor-guard.mjs"
+RISK_TIER="scripts/quality/risk-tier.mjs"
+
+MIN_PYTEST_COUNT="$("$PY_BIN" -I -B - <<'PY'
+import pathlib, re, sys
+
+path = pathlib.Path("CONSTRAINTS.md")
+if not path.is_file():
+    print("verify-t3-dispatcher: error: CONSTRAINTS.md missing", file=sys.stderr)
+    sys.exit(1)
+
+rows: dict[str, str] = {}
+for line in path.read_text(encoding="utf-8").splitlines():
+    if not line.startswith("|"):
+        continue
+    parts = [part.strip() for part in line.strip("|").split("|")]
+    if len(parts) < 2:
+        continue
+    key = parts[0].lower()
+    if key in rows:
+        print(f"verify-t3-dispatcher: error: duplicate metric in CONSTRAINTS.md: {parts[0]!r}", file=sys.stderr)
+        sys.exit(1)
+    rows[key] = parts[1]
+
+matches = [val for key, val in rows.items() if "pytest suite" in key]
+if len(matches) != 1:
+    print("verify-t3-dispatcher: error: 'pytest suite' row missing or duplicated in CONSTRAINTS.md", file=sys.stderr)
+    sys.exit(1)
+match = re.fullmatch(r">=\s*([0-9]+)", matches[0])
+if not match:
+    print(f"verify-t3-dispatcher: error: invalid threshold for 'pytest suite': {matches[0]!r}", file=sys.stderr)
+    sys.exit(1)
+value = int(match.group(1))
+if value < 1:
+    print(f"verify-t3-dispatcher: error: threshold for 'pytest suite' must be >= 1: {value}", file=sys.stderr)
+    sys.exit(1)
+print(value)
+PY
+)"
+if ! [[ "$MIN_PYTEST_COUNT" =~ ^[0-9]+$ ]]; then
+  echo "verify-t3-dispatcher: error: invalid floor parsed from CONSTRAINTS.md: '$MIN_PYTEST_COUNT'" >&2
+  exit 1
+fi
+
+echo "== [1/6] Judge integrity"
+sha256sum -c scripts/quality/SHA256SUMS
+
+echo "== [2/6] Pytest suite (>= ${MIN_PYTEST_COUNT} tests, 0 skips)"
+AST_TEST_COUNT="$("$PY_BIN" -I -B - <<'PY'
+import ast, pathlib, sys
+
+count = 0
+for test_file in sorted(pathlib.Path("tests").glob("test_*.py")):
+    tree = ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            count += 1
+if count < 1:
+    print("verify-t3-dispatcher: error: no test functions found under tests/test_*.py", file=sys.stderr)
+    sys.exit(1)
+print(count)
+PY
+)"
+tmp_junit="$(mktemp)"
+TMP_PATHS+=("$tmp_junit")
+PYTHONPATH="$REPO_ROOT/src" "$PY_BIN" -s -B -m pytest -q --junitxml="$tmp_junit"
+"$PY_BIN" -I -B - "$tmp_junit" "$MIN_PYTEST_COUNT" "$AST_TEST_COUNT" <<'PY'
+import pathlib, sys
+import xml.etree.ElementTree as ET
+
+xml_path = pathlib.Path(sys.argv[1])
+min_count = int(sys.argv[2])
+ast_count = int(sys.argv[3])
+
+if not xml_path.is_file() or xml_path.stat().st_size == 0:
+    print("verify-t3-dispatcher: error: junit xml missing or empty", file=sys.stderr)
+    sys.exit(1)
+
+root = ET.parse(xml_path).getroot()
+if root.tag == "testsuite":
+    suites = [root]
+elif root.tag == "testsuites":
+    suites = list(root.findall("testsuite"))
+else:
+    print(f"verify-t3-dispatcher: error: unexpected junit root tag: {root.tag!r}", file=sys.stderr)
+    sys.exit(1)
+
+if not suites:
+    print("verify-t3-dispatcher: error: junit xml contains no testsuite elements", file=sys.stderr)
+    sys.exit(1)
+
+tests = 0
+failures = 0
+errors = 0
+skipped = 0
+for suite in suites:
+    raw_tests = suite.attrib.get("tests")
+    if raw_tests is None:
+        print("verify-t3-dispatcher: error: testsuite missing tests attribute", file=sys.stderr)
+        sys.exit(1)
+    tests += int(raw_tests)
+    failures += int(suite.attrib.get("failures", "0"))
+    errors += int(suite.attrib.get("errors", "0"))
+    skipped += int(suite.attrib.get("skipped", "0"))
+
+skipped_nodes = len(root.findall(".//skipped"))
+problems = []
+if tests < min_count:
+    problems.append(f"tests={tests} below floor >= {min_count}")
+if tests < ast_count:
+    problems.append(f"tests={tests} below AST test function count {ast_count}")
+if failures != 0:
+    problems.append(f"failures={failures}")
+if errors != 0:
+    problems.append(f"errors={errors}")
+if skipped != 0 or skipped_nodes != 0:
+    problems.append(f"skipped={skipped} skipped_nodes={skipped_nodes}")
+if problems:
+    print(f"verify-t3-dispatcher: error: pytest validation failed: {', '.join(problems)}", file=sys.stderr)
+    sys.exit(1)
+print(f"pytest-suite: OK (ast={ast_count}, tests={tests}, floor>={min_count}, skipped=0)")
+PY
+
+echo "== [3/6] Isolated runtime smoke"
+"$PY_BIN" -I -B - "$REPO_ROOT/src" <<'PY'
+import hashlib, json, os, pathlib, secrets, signal, socket, subprocess, sys, tempfile, time
+import urllib.error, urllib.request
+
+src_dir = sys.argv[1]
+
+with tempfile.TemporaryDirectory(prefix="t3d-smoke-") as tmp_root:
+    base = pathlib.Path(tmp_root)
+    allowed = base / "allowed"
+    state = base / "state"
+    home = base / "home"
+    tokens = base / "tokens"
+    for d in (allowed, state, home):
+        d.mkdir(mode=0o700)
+    token_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
+    fd = os.open(tokens, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(f"smoke-client:{token_hash}\n")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONPATH": src_dir,
+        "HOME": str(home),
+        "T3_DISPATCHER_HOST": "127.0.0.1",
+        "T3_DISPATCHER_PORT": str(port),
+        "T3_DISPATCHER_ALLOWED_ROOT": str(allowed),
+        "T3_DISPATCHER_STATE_DIR": str(state),
+        "T3_DISPATCHER_BEARER_TOKENS_FILE": str(tokens),
+        "T3_DISPATCHER_ALLOW_REGISTER": "false",
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-B", "-m", "t3_dispatcher"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=True,
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    health_url = f"http://127.0.0.1:{port}/healthz"
+    mcp_url = f"http://127.0.0.1:{port}/mcp"
+    cleanup_error = None
+    try:
+        deadline = time.monotonic() + 15.0
+        ready = False
+        last_err = None
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out = proc.stdout.read().decode("utf-8", errors="replace") if proc.stdout else ""
+                err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                raise RuntimeError(
+                    f"server exited prematurely with code {proc.returncode}; stdout={out!r} stderr={err!r}"
+                )
+            try:
+                with opener.open(health_url, timeout=1.0) as resp:
+                    body = resp.read().decode("utf-8", errors="replace")
+                    if resp.status != 200:
+                        raise RuntimeError(f"GET /healthz returned unexpected status {resp.status}: {body!r}")
+                    payload = json.loads(body)
+                    if (
+                        not isinstance(payload, dict)
+                        or payload.get("status") != "ok"
+                        or payload.get("register_open") is not False
+                    ):
+                        raise RuntimeError(f"GET /healthz returned unexpected JSON: {payload!r}")
+                    ready = True
+                    break
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+                last_err = exc
+                time.sleep(0.1)
+        if not ready:
+            raise RuntimeError(f"GET /healthz timed out after 15s (last error: {last_err!r})")
+
+        req = urllib.request.Request(
+            mcp_url,
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with opener.open(req, timeout=5.0) as resp:
+                raise RuntimeError(f"POST /mcp without Authorization returned {resp.status}, expected 401")
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            exc.close()
+            if status != 401:
+                raise RuntimeError(f"POST /mcp without Authorization returned {status}, expected 401")
+    finally:
+        try:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=5.0)
+        except Exception as exc:
+            cleanup_error = exc
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+        if cleanup_error is not None:
+            raise cleanup_error
+        if proc.poll() is None:
+            raise RuntimeError(f"smoke server process {proc.pid} did not terminate")
+
+print("runtime-smoke: OK (GET /healthz -> 200, POST /mcp unauthenticated -> 401, process cleaned up)")
+PY
+
+DIFF_KIND="clean"
+EFFECTIVE_RANGE=""
+ORIGIN_MAIN_SHA=""
+if ORIGIN_MAIN_SHA="$(git rev-parse origin/main 2>/dev/null)" && [ -n "$ORIGIN_MAIN_SHA" ]; then
+  DIFF_BASE="origin/main"
+else
+  DIFF_BASE="HEAD"
+  ORIGIN_MAIN_SHA="$(git rev-parse HEAD)"
+fi
+HEAD_SHA="$(git rev-parse HEAD)"
+has_staged=0
+has_unstaged=0
+untracked_list=""
+
+if [ "$MODE" = "ci" ] || [ "$DIFF_RANGE_SET" -eq 1 ]; then
+  DIFF_KIND="range"
+  EFFECTIVE_RANGE="$DIFF_RANGE"
+else
+  untracked_list="$(mktemp)"
+  TMP_PATHS+=("$untracked_list")
+  git ls-files --others --exclude-standard -z > "$untracked_list"
+  if ! git diff --cached --quiet; then has_staged=1; fi
+  if ! git diff --quiet; then has_unstaged=1; fi
+  if [ "$has_staged" -eq 1 ] && [ "$has_unstaged" -eq 0 ] && [ ! -s "$untracked_list" ]; then
+    DIFF_KIND="staged"
+  elif [ "$has_staged" -eq 0 ] && [ "$has_unstaged" -eq 0 ] && [ ! -s "$untracked_list" ] && [ "$HEAD_SHA" != "$ORIGIN_MAIN_SHA" ]; then
+    DIFF_KIND="range"
+    EFFECTIVE_RANGE="${DIFF_BASE}..HEAD"
+  elif [ "$has_staged" -eq 1 ] || [ "$has_unstaged" -eq 1 ] || [ -s "$untracked_list" ]; then
+    DIFF_KIND="mixed"
+  else
+    DIFF_KIND="clean"
+  fi
+fi
+
+scan_added_diff_stdin() {
+  local tmp_added
+  tmp_added="$(mktemp)"
+  TMP_PATHS+=("$tmp_added")
+  git -c core.quotePath=false diff "$@" --no-renames --text -U0 \
+    | awk '/^@@ /{h=1;next} /^diff --git /{h=0;next} h && /^\+/{print substr($0,2)}' > "$tmp_added"
+  if [ -s "$tmp_added" ]; then
+    gitleaks stdin --no-banner --redact < "$tmp_added"
+  fi
+}
+
+echo "== [4/6] Secret scan (gitleaks)"
+if command -v gitleaks >/dev/null 2>&1 && gitleaks git --help >/dev/null 2>&1 && gitleaks dir --help >/dev/null 2>&1 && gitleaks stdin --help >/dev/null 2>&1; then
+  case "$DIFF_KIND" in
+    range)
+      base_ref="${EFFECTIVE_RANGE%%..*}"
+      base_type=""
+      if [ -n "$base_ref" ]; then
+        if ! base_type="$(git cat-file -t "$base_ref" 2>/dev/null)"; then
+          base_type=""
+        fi
+      fi
+      if [ "$base_type" = "commit" ]; then
+        gitleaks git --no-banner --redact --log-opts="--text $EFFECTIVE_RANGE"
+      elif [ "$base_ref" = "4b825dc642cb6eb9a060e54bf8d69288fbee4904" ]; then
+        if [ "$MODE" = "ci" ]; then
+          echo "verify-t3-dispatcher: warning: gitleaks: empty-tree base (scope limited to HEAD -n 1)" >&2
+        else
+          add_barrier "gitleaks: empty-tree base (scope limited to HEAD -n 1)"
+        fi
+        gitleaks git --no-banner --redact --log-opts="--text -n 1 HEAD"
+      else
+        if [ "$MODE" = "ci" ]; then
+          echo "verify-t3-dispatcher: error: gitleaks: base $base_ref unreachable (not audited)" >&2
+          exit 1
+        fi
+        add_barrier "gitleaks: base $base_ref unreachable (not audited)"
+      fi
+      ;;
+    staged)
+      scan_added_diff_stdin --cached
+      ;;
+    mixed)
+      if [ "$has_staged" -eq 1 ]; then
+        scan_added_diff_stdin --cached
+      fi
+      if [ "$HEAD_SHA" != "$ORIGIN_MAIN_SHA" ]; then
+        gitleaks git --no-banner --redact --log-opts="--text ${DIFF_BASE}..HEAD"
+      fi
+      if [ "$has_unstaged" -eq 1 ]; then
+        scan_added_diff_stdin
+      fi
+      if [ -s "$untracked_list" ]; then
+        tmp_gl_dir="$(mktemp -d)"
+        TMP_PATHS+=("$tmp_gl_dir")
+        copied_gl=0
+        while IFS= read -r -d '' u; do
+          if [ -n "$u" ] && [ -f "$u" ] && [ ! -L "$u" ]; then
+            mkdir -p -- "$tmp_gl_dir/$(dirname -- "$u")"
+            cp -- "$u" "$tmp_gl_dir/$u"
+            copied_gl=1
+          fi
+        done < "$untracked_list"
+        if [ "$copied_gl" -eq 1 ]; then
+          gitleaks dir "$tmp_gl_dir" --no-banner --redact
+        fi
+      fi
+      ;;
+    clean)
+      echo "gitleaks: clean at ${DIFF_BASE}"
+      ;;
+  esac
+else
+  if [ "$MODE" = "ci" ]; then
+    echo "verify-t3-dispatcher: error: gitleaks (git, dir, and stdin subcommands) unavailable on runner" >&2
+    exit 1
+  fi
+  add_barrier "gitleaks (git, dir, and stdin subcommands) unavailable on host"
+fi
+
+case "$DIFF_KIND" in
+  range)
+    echo "== [5/6] Floor guard (--range $EFFECTIVE_RANGE)"
+    node "$FLOOR_GUARD" --range "$EFFECTIVE_RANGE"
+    echo "== [6/6] Risk tier (--range $EFFECTIVE_RANGE)"
+    node "$RISK_TIER" --range "$EFFECTIVE_RANGE" --json
+    ;;
+  staged)
+    echo "== [5/6] Floor guard (--staged)"
+    node "$FLOOR_GUARD" --staged
+    echo "== [6/6] Risk tier (--staged)"
+    node "$RISK_TIER" --staged --json
+    ;;
+  mixed)
+    tmp_diff="$(mktemp)"
+    TMP_PATHS+=("$tmp_diff")
+    git -c core.quotePath=false diff --no-renames --text "$DIFF_BASE" > "$tmp_diff"
+    while IFS= read -r -d '' u; do
+      rc=0
+      if git -c core.quotePath=false diff --no-index --text -- /dev/null "$u" >> "$tmp_diff"; then
+        rc=0
+      else
+        rc=$?
+      fi
+      if [ "$rc" -gt 1 ]; then
+        exit "$rc"
+      fi
+    done < "$untracked_list"
+
+    changed_list="$(mktemp)"
+    TMP_PATHS+=("$changed_list")
+    git -c core.quotePath=false diff --no-renames --name-only -z "$DIFF_BASE" > "$changed_list"
+    all_files=()
+    declare -A seen_files=()
+    while IFS= read -r -d '' f; do
+      if [ -n "$f" ] && [ -z "${seen_files[$f]+x}" ]; then
+        seen_files["$f"]=1
+        all_files+=("$f")
+      fi
+    done < "$changed_list"
+    while IFS= read -r -d '' u; do
+      if [ -n "$u" ] && [ -z "${seen_files[$u]+x}" ]; then
+        seen_files["$u"]=1
+        all_files+=("$u")
+      fi
+    done < "$untracked_list"
+
+    echo "== [5/6] Floor guard (--diff temp)"
+    node "$FLOOR_GUARD" --diff "$tmp_diff"
+    echo "== [6/6] Risk tier (--files)"
+    if [ "${#all_files[@]}" -gt 0 ]; then
+      node "$RISK_TIER" --json --files -- "${all_files[@]}"
+    else
+      echo "diff: clean at ${DIFF_BASE}"
+    fi
+    ;;
+  clean)
+    echo "== [5/6] Floor guard: diff: clean at ${DIFF_BASE}"
+    echo "== [6/6] Risk tier: diff: clean at ${DIFF_BASE}"
+    ;;
+esac
+
+if [ "${#BARRIERS[@]}" -gt 0 ]; then
+  echo "=== BARRIERS ==="
+  for b in "${BARRIERS[@]}"; do
+    echo "BARRIER: $b"
+  done
+fi
+echo "verify-t3-dispatcher: PASS"
