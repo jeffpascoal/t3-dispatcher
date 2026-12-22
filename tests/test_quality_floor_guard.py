@@ -45,7 +45,7 @@ def test_long_whitespace_run_finishes_without_findings(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "command",
-    ["exit 0", "(exit 0)", "( exit 0 )", "exit '0'", 'exit "0"'],
+    ["exit 0", "(exit 0)", "( exit 0 )", "(  exit 0)", "exit '0'", 'exit "0"'],
 )
 def test_exit_zero_bypass_is_flagged(tmp_path: Path, command: str) -> None:
     code, report = run_guard(tmp_path, f"run: x {OR} {command}")
