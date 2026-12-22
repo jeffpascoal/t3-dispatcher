@@ -10,8 +10,9 @@ on:
 permissions:
   contents: read
 
+# Each push to main gets its own group and runs to completion; only PRs cancel the previous run.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
