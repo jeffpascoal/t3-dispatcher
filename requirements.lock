@@ -252,12 +252,12 @@ email-validator==2.4.0 \
 exceptiongroup==1.3.2 \
     --hash=sha256:41c6a70dfec22050d3d8b43386b059a4dc0bca3f3d40a40971cb206fff1785af \
     --hash=sha256:ca82e69f0cb535fbde934885744b67669a3efddd50fe7bc00d3398839fcaddec
-fastmcp==4.2.7 \
-    --hash=sha256:551864d5ab78301a4d1c06260a1547c7d3460445af69f9ed0e881d8baad30aad \
-    --hash=sha256:df6757b7612dde81fe06f0744931f3b5f5b06e6e1fe9f3ce0aabeee2ec2ca562
-fastmcp-slim==4.2.7 \
-    --hash=sha256:0b9268d1c30834f19eca4551d01a1ab84589fe8d128232d6c052dcf33a948737 \
-    --hash=sha256:4aedcf70593df8d8a19deadb2694d249e99fc8349c26ab0d90c9ef80518eab9c
+fastmcp==4.2.12 \
+    --hash=sha256:646a31f4aa9d26f6131ca9ed391db516dfd89816630906e9ffb77a1a33dd5b6e \
+    --hash=sha256:677b729a200c7fa68a3f5de3acd807dbbeec01c209706a291a72ef6747507de1
+fastmcp-slim==4.2.12 \
+    --hash=sha256:9f76ccaa55ca779a5cd0e8f332f64965e5a57a5199810515248fd148779da006 \
+    --hash=sha256:c48eb5a7c7805718cc502ec451cdcdf53b731dcc88ca830a8e32102d8d97f2f8
 griffelib==2.4.1 \
     --hash=sha256:40c028dd2e623f464423f0e11e3c553158f1cf4f1368239a370534d73e1407ff \
     --hash=sha256:76bc562f936ad1ce198d2cf6d0731bd5c92a7d934b69ef828ef22ee0ffdb62ce
