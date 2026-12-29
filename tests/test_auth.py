@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
@@ -177,6 +178,72 @@ async def test_registration_gate_open_allows_dcr_and_persists(tmp_path: Path) ->
         assert body["client_id"]
         assert (state_dir / "jwt-signing.key").exists()
         assert (state_dir / "oauth-store").is_dir()
+
+
+# FastMCP >= 4.2.11 stops reading bodies over 4 MiB on its own OAuth routes with a 413
+# (GHSA-qj57-rjw3-rgx3). Older versions buffer the whole body in memory or on disk.
+OAUTH_BODY_LIMIT_BYTES = 4 * 1024 * 1024
+OAUTH_CHUNK_BYTES = 64 * 1024
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declare_length", [True, False], ids=["content-length", "chunked"])
+@pytest.mark.parametrize("path", ["/token", "/authorize", "/register", "/consent"])
+async def test_unauthenticated_oauth_routes_reject_oversized_body(
+    tmp_path: Path, path: str, declare_length: bool
+) -> None:
+    settings = Settings.from_env(
+        {
+            "T3_DISPATCHER_ALLOWED_ROOT": str(tmp_path),
+            "T3_DISPATCHER_STATE_DIR": str(tmp_path / "state"),
+            "T3_DISPATCHER_PUBLIC_URL": "https://dispatcher.example.ts.net",
+            "T3_DISPATCHER_GITHUB_CLIENT_ID": "test-client-id",
+            "T3_DISPATCHER_GITHUB_CLIENT_SECRET": "test-client-secret",
+            "T3_DISPATCHER_ALLOWED_GITHUB_USERS": "alice",
+            "T3_DISPATCHER_ALLOW_REGISTER": "true",
+        }
+    )
+    if path == "/register":
+        content_type = "application/json"
+        prefix, suffix = b'{"client_name": "', b'"}'
+    else:
+        # A file part: form parsers cap plain fields, but spool files without a size limit.
+        content_type = "multipart/form-data; boundary=b"
+        prefix = (
+            b'--b\r\nContent-Disposition: form-data; name="f"; filename="f"\r\n'
+            b"Content-Type: application/octet-stream\r\n\r\n"
+        )
+        suffix = b"\r\n--b--\r\n"
+
+    consumed = 0
+
+    async def send(http: httpx.AsyncClient, filler: int) -> httpx.Response:
+        nonlocal consumed
+        consumed = 0
+        payload = prefix + b"x" * filler + suffix
+
+        async def stream() -> AsyncIterator[bytes]:
+            nonlocal consumed
+            for start in range(0, len(payload), OAUTH_CHUNK_BYTES):
+                chunk = payload[start : start + OAUTH_CHUNK_BYTES]
+                consumed += len(chunk)
+                yield chunk
+
+        headers = {"Content-Type": content_type}
+        if declare_length:
+            headers["Content-Length"] = str(len(payload))
+        return await http.post(path, content=stream(), headers=headers)
+
+    transport = httpx.ASGITransport(app=create_http_app(settings))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+        small = await send(http, 1024)
+        assert small.status_code not in {404, 405, 413}
+
+        oversized = await send(http, 2 * OAUTH_BODY_LIMIT_BYTES)
+        assert (oversized.status_code, consumed <= OAUTH_BODY_LIMIT_BYTES + OAUTH_CHUNK_BYTES) == (
+            413,
+            True,
+        ), f"status={oversized.status_code} consumed={consumed}"
 
 
 @pytest.mark.asyncio
